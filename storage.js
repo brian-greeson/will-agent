@@ -1,4 +1,5 @@
 import {openNodeSqliteStorage} from '@earendil-works/pi-durable/storage/sqlite/node';
+import {openMemory} from './memory.js';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -167,5 +168,5 @@ export function createStore(database = process.env.WILL_DB || process.env.GEMMA_
     }
   }
   function pendingRestore() { return existsSync(original); }
-  return {openStorage,readConfig,save,load,list,deleteSnapshot,replace,restore,recover,pendingRestore};
+  return {openStorage,openMemory:()=>openMemory(db),readConfig,save,load,list,deleteSnapshot,replace,restore,recover,pendingRestore};
 }

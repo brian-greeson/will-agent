@@ -1,6 +1,7 @@
 import {model, models, compactionFor, parseInput, clearAttachments} from './models.js';
 import {withServer} from './server.js';
 import {createStore} from './storage.js';
+import {cognition} from './extensions/cognition.js';
 import {createInterface} from 'node:readline/promises';
 import {BACKGROUND_CONTEXT as ctx} from '@earendil-works/chord/context';
 import {AgentDoc,AssistantEntry,createRegistry,defineExtension,Harness,section} from '@earendil-works/pi-durable';
@@ -10,25 +11,34 @@ export async function connect(store, selected = model, modelsForSession = models
  const state=store.readConfig();
  const registry=createRegistry();
  const sections=['identity','behaviors'].map(key=>section(key,()=>state[key],{tag:false}));
- registry.install(defineExtension({name:'will',sections}));
  const storage=await store.openStorage();
- const harness=await Harness.open(storage,{
-  models:modelsForSession,registry,
-  settings:{compaction:compactionFor(selected)}
- },ctx);
+ let memory, harness;
  try {
+  memory=store.openMemory();
+  registry.install(defineExtension({name:'will',sections,...cognition(memory)}));
+  harness=await Harness.open(storage,{
+   models:modelsForSession,registry,
+   settings:{compaction:compactionFor(selected)}
+  },ctx);
+  harness.closed.then(memory.close);
   const desired={provider:selected.provider,modelId:selected.id};
   const root=await harness.root(ctx,{agent:{model:desired}});
   // root() uses its options only on first creation. Keep the same conversation on model changes.
   const {model:current}=await harness.snapshot(AgentDoc,root.id,ctx);
   if(current?.provider!==desired.provider || current?.modelId!==desired.modelId)
    await root.configure({model:desired},ctx);
-  return {state,harness,root,close:()=>harness.close(ctx)};
- } catch(error) { await harness.close(ctx); throw error; }
+  return {state,memory,harness,root,close:()=>harness.close(ctx)};
+ } catch(error) {
+  if(harness) await harness.close(ctx);
+  else { memory?.close(); await storage.close(ctx); }
+  throw error;
+ }
 }
 
 let session;
-const help = `/snapshot NAME   Save conversation, identity and behavior
+const help = `/state           Inspect Will's internal state and memory settings
+/recall [words]  Browse or search memories without reinforcing them
+/snapshot NAME   Save conversation, memory, state, identity and behavior
 /snapshots       List saved snapshots
 /restore NAME    Replace the current state without saving it (requires confirmation)
 /delete-snapshot NAME    Delete a snapshot permanently (requires confirmation)
@@ -38,6 +48,8 @@ async function command(line,term,signal) {
  const [cmd,name,...extra]=line.split(/\s+/);
  switch(cmd) {
   case '/help': console.log(help); break;
+  case '/state': console.dir(session.memory.inspect(),{depth:null}); break;
+  case '/recall': console.dir(session.memory.recall(line.slice(cmd.length).trim()),{depth:null}); break;
   case '/snapshot':
    if(!name || extra.length) throw Error('Usage: /snapshot NAME');
    await store.save(name,session.state);
@@ -55,7 +67,7 @@ async function command(line,term,signal) {
   case '/restore': {
    if(!name || extra.length) throw Error('Usage: /restore NAME');
    const target=store.load(name);
-   if(await term.question('Replace conversation, identity and behavior without backup? Type the snapshot name to confirm: ',{signal})!==name) {
+   if(await term.question('Replace conversation, memory, state, identity and behavior without backup? Type the snapshot name to confirm: ',{signal})!==name) {
     console.log('Restore cancelled.');
     break;
    }
