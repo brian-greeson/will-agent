@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 const runtime = fileURLToPath(new URL('./gemma/.runtime/llama-b13793', import.meta.url));
 const executable = join(runtime, 'llama-server');
 const data = '/models/gemma4-12b-abliterated';
-const log = join(data, 'server.log');
 
 function check(program, args, message, options = {}) {
   const result = spawnSync(program, args, options);
@@ -39,7 +38,7 @@ async function waitForServer(url, signal) {
     }
     await sleep(500, undefined, {signal});
   }
-  throw new Error('Timed out loading Gemma. See '+log);
+  throw new Error('Timed out loading Gemma.');
 }
 
 // Keep one lock across startup, inference and shutdown. flock receives
@@ -74,25 +73,24 @@ export async function withServer(model, runAgent) {
     await checkPort(hostname, Number(port));
     const env = {...process.env,
       LD_LIBRARY_PATH: [runtime, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':')};
+    // Keep the server's cache in memory and private prompts out of logs.
+    for (const key of Object.keys(env)) if (key.startsWith('LLAMA_ARG_')) delete env[key];
     const result = spawnSync(executable, ['--list-devices'], {cwd:data, env, encoding:'utf8'});
     if (result.error) throw result.error;
     const devices = result.stdout + result.stderr;
-    writeFileSync(join(data,'devices.log'), devices);
     console.log(devices.trim());
     const device = devices.match(/(Vulkan\d+):.*(?:AMD|Radeon|NAVI22)/)?.[1];
     if (result.status !== 0 || !device) throw new Error('AMD Vulkan device unavailable.');
     signal.throwIfAborted();
-    const fd = openSync(log, 'w');
-    try {
-      server = spawn(executable, [
+    server = spawn(executable, [
         '-m', 'Gemma-4-12B-it-Abliterated-Q4_K_M.gguf', '--mmproj', 'mmproj-F16.gguf',
+        '--no-ui','--log-disable','--cache-ram','0','--no-context-shift',
         '--device', device, '-ngl','99', '-c',String(model.contextWindow), '-np','1',
         '--host',hostname, '--port',port, '--alias',model.id, '--jinja','--reasoning','off'
-      ], {cwd:data, env, stdio:['ignore',fd,fd,lock]});
-    } finally { closeSync(fd); }
+    ], {cwd:data, env, stdio:['ignore','ignore','ignore',lock]});
     server.once('error', error => controller.abort(error));
     closed = new Promise(resolve => server.once('close', code => {
-      if (!stopping) controller.abort(new Error('llama-server stopped ('+code+'). See '+log));
+      if (!stopping) controller.abort(new Error('llama-server stopped ('+code+').'));
       resolve();
     }));
     console.log('Loading Gemma on the GPU...');
@@ -100,10 +98,10 @@ export async function withServer(model, runAgent) {
     const props = await fetch(origin+'/props', {
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
     });
-    if (!props.ok) throw Error('Cannot verify llama.cpp context size. See '+log);
+    if (!props.ok) throw Error('Cannot verify llama.cpp context size.');
     const actual = (await props.json()).default_generation_settings?.n_ctx;
     if (actual !== model.contextWindow)
-      throw Error('Expected '+model.contextWindow+' context tokens, got '+actual+'. See '+log);
+      throw Error('Expected '+model.contextWindow+' context tokens, got '+actual+'.');
     signal.throwIfAborted();
     await runAgent(signal);
     signal.throwIfAborted();

@@ -1,14 +1,11 @@
-import {openNodeSqliteStorage} from '@earendil-works/pi-durable/storage/sqlite/node';
-import {openMemory} from './memory.js';
+import {openMemory,checkSchema} from './memory.js';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const valid = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-const defaults = '/models/agents/pi-durable';
-const source = fileURLToPath(new URL('./', import.meta.url));
+const defaults = '/models/agents/will';
 const read = path => readFileSync(path, 'utf8');
 function checkName(name) {
   if (typeof name !== 'string' || !valid.test(name)) throw Error('Use 1–64 letters, digits, underscores or hyphens. Start with a letter or digit.');
@@ -17,23 +14,20 @@ function verify(file) {
   if (!lstatSync(file).isFile()) throw Error('Missing database file.');
   const db = new DatabaseSync(file, {readOnly:true});
   try {
-    if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok' ||
-        !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table'").get())
-      throw Error('Invalid or empty SQLite database.');
+    checkSchema(db);
+    if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok')
+      throw Error('Invalid memory database.');
   } finally { db.close(); }
 }
 
-export function createStore(database = process.env.WILL_DB || process.env.GEMMA_DB, project = source) {
-  // Never silently start a second identity when upgrading an existing installation.
-  const legacy = join(defaults,'databases/gemma4.sqlite');
-  const db = resolve(database || (existsSync(legacy) || existsSync(legacy+'.restore')
-    ? legacy : join(defaults,'databases/will.sqlite')));
-  const parent = database ? db+'.snapshots' : join(defaults,'backups/snapshots');
+export function createStore(database = process.env.WILL_DB, project = import.meta.dirname) {
+  const db = resolve(database || join(defaults,'will.sqlite'));
+  const parent = database ? db+'.snapshots' : join(defaults,'snapshots');
   const identity = join(project,'personality/identity.md');
   const behaviors = join(project,'behaviors/core.md');
-  function openStorage() {
-    mkdirSync(dirname(db), {recursive:true});
-    return openNodeSqliteStorage(db);
+  function open() {
+    mkdirSync(dirname(db), {recursive:true,mode:0o700});
+    return openMemory(db);
   }
   function readConfig() {
     return {identity:read(identity),behaviors:read(behaviors)};
@@ -44,13 +38,13 @@ export function createStore(database = process.env.WILL_DB || process.env.GEMMA_
     if (!existsSync(dir)) throw Error('Unknown snapshot "'+name+'".');
     if (!lstatSync(dir).isDirectory()) throw Error('Invalid snapshot directory.');
     const info = JSON.parse(read(join(dir,'manifest.json')));
-    if (![1,2].includes(info.version) || info.name !== name || info.kind !== 'snapshot')
+    if (info.version !== 3 || info.name !== name || info.kind !== 'snapshot')
       throw Error('Invalid manifest for '+name);
     return {dir,info};
   }
   function load(name) {
-    const {dir,info} = entry(name);
-    const file = join(dir,info.version === 1 ? 'gemma4.sqlite' : 'will.sqlite');
+    const {dir} = entry(name);
+    const file = join(dir,'will.sqlite');
     verify(file);
     return {db:file,identity:read(join(dir,'identity.md')),behaviors:read(join(dir,'core.md'))};
   }
@@ -75,7 +69,7 @@ export function createStore(database = process.env.WILL_DB || process.env.GEMMA_
       verify(file);
       writeFileSync(join(tmp,'identity.md'),state.identity);
       writeFileSync(join(tmp,'core.md'),state.behaviors);
-      const info={version:2,kind:'snapshot',name,created:new Date().toISOString()};
+      const info={version:3,kind:'snapshot',name,created:new Date().toISOString()};
       writeFileSync(join(tmp,'manifest.json'),JSON.stringify(info,null,2)+'\n');
       renameSync(tmp,dest);
     } catch(error) {
@@ -168,5 +162,5 @@ export function createStore(database = process.env.WILL_DB || process.env.GEMMA_
     }
   }
   function pendingRestore() { return existsSync(original); }
-  return {openStorage,openMemory:()=>openMemory(db),readConfig,save,load,list,deleteSnapshot,replace,restore,recover,pendingRestore};
+  return {open,readConfig,save,load,list,deleteSnapshot,replace,restore,recover,pendingRestore};
 }

@@ -1,43 +1,52 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {DatabaseSync} from 'node:sqlite';
-import {mkdtempSync,rmSync,mkdirSync,writeFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync,rmSync,mkdirSync,writeFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createStore} from '../storage.js';
 
-test('live WAL, restore, rollback and name safety', async t=>{
- const base=mkdtempSync(join(tmpdir(),'will-test-'));
- t.after(()=>rmSync(base,{recursive:true,force:true}));
- for (const file of ['personality/identity.md','behaviors/core.md']) {
-  mkdirSync(join(base,file.split('/')[0]));
-  writeFileSync(join(base,file),'original');
- }
- const path=join(base,'test.sqlite');
- const store=createStore(path,base);
- const current=store.readConfig();
- const db=new DatabaseSync(path);
- t.after(()=>{if(db.isOpen) db.close()});
- db.exec('PRAGMA journal_mode=WAL; CREATE TABLE memories(value); INSERT INTO memories VALUES (1)');
- await store.save('baseline',current);
- db.exec('INSERT INTO memories VALUES (2)');
- writeFileSync(join(base,'personality/identity.md'),'changed');
- await store.save('safety',store.readConfig());
- await assert.rejects(store.save('baseline',current),/already exists/);
- assert.throws(()=>store.load('../bad'));
- assert.throws(()=>store.load('missing'),/Unknown/);
- assert.throws(()=>store.replace(store.load('baseline')),/in use/);
- db.close();
- function values(){
-  const conn=new DatabaseSync(path,{readOnly:true});
-  try{return conn.prepare('SELECT value FROM memories').all().map(row=>row.value);}
-  finally {conn.close();}
- }
- store.replace(store.load('baseline'));
- assert.deepEqual(values(),[1]);
- assert.equal(store.readConfig().identity,'original');
- store.replace(store.load('safety'));
- assert.deepEqual(values(),[1,2]);
- assert.equal(store.readConfig().identity,'changed');
- assert.equal(store.list().length,2);
+test('manual snapshots restore memory and state, with rollback after interruption',async t=>{
+  const base=mkdtempSync(join(tmpdir(),'will-test-'));
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  for (const file of ['personality/identity.md','behaviors/core.md']) {
+    mkdirSync(join(base,file.split('/')[0]));
+    writeFileSync(join(base,file),'original');
+  }
+  const db=join(base,'test.sqlite');
+  const store=createStore(db,base);
+  const memory=store.open();
+  memory.remember('First');
+  memory.setState('attention','Learning');
+  await store.save('baseline',store.readConfig());
+  await assert.rejects(store.save('baseline',store.readConfig()),/already exists/);
+  assert.throws(()=>store.load('../bad'));
+  const target=store.load('baseline');
+  assert.throws(()=>store.replace(target),/in use/);
+  memory.remember('Later');
+  memory.removeState('attention');
+  memory.close();
+  writeFileSync(join(base,'personality/identity.md'),'changed');
+  await assert.rejects(store.restore(target,()=>{throw Error('cannot reopen')}),/cannot reopen/);
+  const child=spawnSync(process.execPath,['--input-type=module','-e',`
+    import {createStore} from '${new URL('../storage.js',import.meta.url)}';
+    const store=createStore(process.argv[1],process.argv[2]);
+    await store.restore(store.load('baseline'),()=>{store.open();process.exit(42)});
+  `,db,base],{encoding:'utf8'});
+  assert.equal(child.status,42,child.stderr);
+  store.recover();
+  assert.equal(store.readConfig().identity,'changed');
+  const recovered=store.open();
+  assert.equal(recovered.recall().length,2);
+  assert.deepEqual(recovered.inspect().state,{});
+  recovered.close();
+  const restored=await store.restore(target,store.open);
+  assert.equal(restored.inspect().state.attention,'Learning');
+  assert.deepEqual(restored.recall().map(r=>r.content),['First']);
+  restored.close();
+  assert.equal(store.readConfig().identity,'original');
+  assert.equal(existsSync(db+'.restore'),false);
+  assert.deepEqual(store.list().map(s=>s.name),['baseline']);
+  store.deleteSnapshot('baseline');
+  assert.deepEqual(store.list(),[]);
 });

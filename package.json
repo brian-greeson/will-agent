@@ -1,19 +1,12 @@
 {
-  "name": "pi-durable",
+  "name": "will",
   "version": "1.0.0",
-  "description": "",
-  "main": "agent.js",
+  "private": true,
+  "type": "module",
+  "main": "will.js",
   "scripts": {
-    "start": "node agent.js",
+    "start": "node will.js",
     "test": "node --test"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "module",
-  "dependencies": {
-    "@earendil-works/chord": "^1.12.0",
-    "@earendil-works/pi-ai": "^1.12.0",
-    "@earendil-works/pi-durable": "^1.12.0"
-  }
+  "license": "ISC"
 }

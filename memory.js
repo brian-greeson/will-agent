@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 
 export const defaults = Object.freeze({
-  step:1, decay:0.05, reinforcement:1, association:0.5, impact:1, spontaneous:3,
+  step:1, decay:0.05, reinforcement:1, association:0.5, impact:1, spontaneous:3, fade:0.5,
   ignore:'a an the and but or if as at about by for from in of on to with i me my you your we our it its this that is are was were be been have has had do did does can would should could what when how where who why please remember recall tell'
 });
 
@@ -23,15 +23,27 @@ function words(value) {
   return new Set(value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu));
 }
 
+// Never mix transcripts or unrelated tables into Will's database or snapshots.
+export function checkSchema(db,allowEmpty=false) {
+  const names=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
+    .all().map(row=>row.name).sort();
+  if (allowEmpty && !names.length) return;
+  if (names.join(',')!=='will_associations,will_internal,will_memories')
+    throw Error('Expected a Will memory database.');
+}
+
 export function openMemory(path) {
   const db=new DatabaseSync(path);
   try {
+    checkSchema(db,true);
     db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA secure_delete=ON;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS will_internal (
         id INTEGER PRIMARY KEY CHECK(id=1), position REAL, state TEXT, settings TEXT
       );
-      INSERT OR IGNORE INTO will_internal VALUES(1,0,'{}','{}');
+      INSERT OR IGNORE INTO will_internal VALUES(1,0,'{"attention":"Introspection"}','{}');
       CREATE TABLE IF NOT EXISTS will_memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, impact REAL, source TEXT,
         created REAL, last_recalled REAL, recall_count INTEGER DEFAULT 0, strength REAL DEFAULT 1
@@ -59,7 +71,7 @@ export function openMemory(path) {
       }
       if (key==='spontaneous' && (!Number.isInteger(value) || value>10))
         throw Error('Spontaneous recall count must be an integer from 0 to 10.');
-      settings[key]=number(value,1e6);
+      settings[key]=number(value,key==='fade'?1:1e6);
     }
     db.prepare('UPDATE will_internal SET settings=?').run(JSON.stringify(settings));
     return settings;
@@ -92,8 +104,7 @@ export function openMemory(path) {
   }
   function revise(id,content,impact,strength,source) {
     const old=get(id);
-    // The note is editable. Keep the link to the originating conversation entry.
-    if (source!==undefined) old.source={entry:old.source?.entry,note:source};
+    if (source!==undefined) old.source=source;
     db.prepare('UPDATE will_memories SET content=?,impact=?,strength=?,source=? WHERE id=?')
       .run(text(content??old.content),number(impact??old.impact,1),number(strength??old.strength),
         json(old.source,512,'Source'),id);
@@ -117,20 +128,41 @@ export function openMemory(path) {
     return get(id);
   }
 
+  function access(row,{position,settings}) {
+    const age=position-(row.last_recalled??row.created);
+    const weight=row.strength*(1+settings.impact*row.impact);
+    return weight ? weight/(1+settings.decay*age/weight) : 0;
+  }
+
+  // Follow remembered experiences from an anchor until accessibility fades.
+  function review(query,start) {
+    const anchor=start??recall(query,1)[0]?.id;
+    if (!anchor) return [];
+    const now=inspect(), items=[];
+    let peak=0;
+    for (const row of db.prepare('SELECT * FROM will_memories WHERE id>=? ORDER BY id').iterate(anchor)) {
+      if (!items.length && row.id!==anchor) throw Error('Unknown memory: '+anchor);
+      const score=access(row,now);
+      if (score<peak*now.settings.fade || !score) break;
+      peak=Math.max(peak,score);
+      items.push(record({...row,access:score}));
+      if (items.length===20) break;
+    }
+    return items;
+  }
+
   // Only direct matches activate their neighbors. Surfacing a memory never reinforces it.
   function recall(query='',limit=5) {
     if (!Number.isInteger(limit) || limit<0 || limit>20) throw Error('Recall limit must be 0–20.');
     if (!limit) return [];
-    const {position,settings}=inspect();
+    const now=inspect(), {settings}=now;
     const terms=words(query).difference(words(settings.ignore));
     const browse=!query.trim();
     if (!browse && !terms.size) return [];
     const rows=db.prepare('SELECT * FROM will_memories').all();
     const direct=new Map(), linked=new Map();
     for (const row of rows) {
-      const age=position-(row.last_recalled??row.created);
-      const weight=row.strength*(1+settings.impact*row.impact);
-      row.access=weight ? weight/(1+settings.decay*age/weight) : 0;
+      row.access=access(row,now);
       if (browse) direct.set(row.id,1);
       else {
         const tokens=words(row.content);
@@ -148,5 +180,5 @@ export function openMemory(path) {
       .slice(0,limit).map(record);
   }
   return {inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
-    get,remember,revise,forget,associate,reinforce,recall,close:()=>db.close()};
+    get,remember,revise,forget,associate,reinforce,recall,review,close:()=>db.close()};
 }
