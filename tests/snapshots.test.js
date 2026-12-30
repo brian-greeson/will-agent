@@ -19,12 +19,14 @@ test('manual snapshots restore memory and state, with rollback after interruptio
   memory.remember('First');
   memory.setState('attention','Learning');
   memory.goals.create({objective:'Learn',doneWhen:'One observation'});
+  memory.drives.inquiry.wonder({action:'ask',question:'Will this survive recovery?'});
   await store.save('baseline',store.readConfig());
   await assert.rejects(store.save('baseline',store.readConfig()),/already exists/);
   assert.throws(()=>store.load('../bad'));
   const target=store.load('baseline');
   assert.throws(()=>store.replace(target),/in use/);
   memory.remember('Later');
+  memory.drives.inquiry.wonder({action:'abandon',id:1});
   memory.goals.update({id:1,status:'completed',progress:'Observed a change'});
   memory.removeState('attention');
   memory.close();
@@ -44,6 +46,7 @@ test('manual snapshots restore memory and state, with rollback after interruptio
   assert.deepEqual(recovered.inspect().state,{});
   recovered.close();
   const restored=await store.restore(target,store.open);
+  assert.equal(restored.drives.inquiry.wonder({action:'list'})[0].question,'Will this survive recovery?');
   assert.equal(restored.inspect().state.attention,'Learning');
   assert.equal(restored.goals.summary().active.id,1);
   assert.equal(restored.goals.review({id:1}).progress.length,1);

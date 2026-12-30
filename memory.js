@@ -1,3 +1,4 @@
+import {openDrives} from './drives.js';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import {openGoals} from './goals.js';
@@ -50,9 +51,9 @@ export function checkSchema(db,allowEmpty=false) {
     throw Error('Expected a Will memory database.');
 }
 
-export function openMemory(path) {
+export function openMemory(path,phase) {
   const db=new DatabaseSync(path);
-  let goals;
+  let goals,drives;
   try {
     checkSchema(db,true);
     db.exec(`
@@ -62,7 +63,7 @@ export function openMemory(path) {
       CREATE TABLE IF NOT EXISTS will_internal (
         id INTEGER PRIMARY KEY CHECK(id=1), position REAL, state TEXT, settings TEXT
       );
-      INSERT OR IGNORE INTO will_internal VALUES(1,0,'{"attention":"Introspection"}','{}');
+      INSERT OR IGNORE INTO will_internal(id,position,state,settings) VALUES(1,0,'{}','{}');
       CREATE TABLE IF NOT EXISTS will_memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT, impact REAL, source TEXT,
         created REAL, last_recalled REAL, recall_count INTEGER DEFAULT 0, strength REAL DEFAULT 1
@@ -74,10 +75,11 @@ export function openMemory(path) {
       );
     `);
     goals=openGoals(db);
+    drives=openDrives(db,phase);
   } catch (error) { db.close(); throw error; }
 
   function inspect() {
-    const {position,state,settings}=db.prepare('SELECT * FROM will_internal').get();
+    const {position,state,settings}=db.prepare('SELECT position,state,settings FROM will_internal').get();
     return {position,state:JSON.parse(state),settings:{...defaults,...JSON.parse(settings)}};
   }
   function configure(patch) {
@@ -245,10 +247,10 @@ export function openMemory(path) {
       return result;
     };
   }
-  return {goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
+  return {drives,goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
     stateCapacity:(state=inspect().state)=>capacity(JSON.stringify(state).length,stateLimit()),
     count:()=>db.prepare('SELECT count(*) AS total FROM will_memories').get().total,
-    remember,revise,forget,associate,reinforce,close:()=>db.close(),
+    remember,revise,forget,associate,reinforce,close:()=>{drives?.close();db.close();},
     get:timed('byId',get),recall:timed('recall',recall),review:timed('review',review),
     spontaneous:timed('spontaneous',recall),searchTimes:()=>structuredClone(searchTimes)};
 }

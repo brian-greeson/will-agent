@@ -24,10 +24,13 @@ function currentInput(memory,input,trial,reason,history) {
   const stateCapacity=memory.stateCapacity?.(state)??legacyCapacity(state);
   // Preserve the original recall allowance even when state grows past 2,048.
   let remaining=Math.max(2048,4096-stateCapacity.used);
-  if (query && settings.spontaneous) {
-    const matches=memory.spontaneous(query,input?settings.spontaneous:20);
-    const ranked=input?matches:habituate(matches,history,familiar);
-    report.coolingMatches=matches.length-ranked.length;
+  let quiet=false;
+  if (settings.spontaneous && (query || memory.drives && !input && !attentionShift)) {
+    const matches=query?memory.spontaneous(query,input?settings.spontaneous:20):[];
+    let ranked=input?matches:habituate(matches,history,familiar);
+    if (memory.drives && !input && !attentionShift)
+      ({ranked,quiet}=memory.drives.cues(memory,ranked));
+    report.coolingMatches=Math.max(0,matches.length-ranked.length);
     for (const {id,content,impact,source} of ranked.slice(0,settings.spontaneous)) {
       const item={id,content,impact,source};
       const size=JSON.stringify(item).length;
@@ -41,9 +44,12 @@ function currentInput(memory,input,trial,reason,history) {
   // A hot reload can retain a memory instance from before count() was added.
   const summary={totalStored:memory.count?.(),spontaneousRecall:memories,recallQuery:query};
   const goals=memory.goals?.summary();
-  const content=JSON.stringify({origin:'internal',position,externalInput:input?'Brian':null,
+  const question=!input && !attentionShift && !goals?.active
+    ? memory.drives?.inquiry?.pick(focus,memory.drives.metrics().boredom??0) : undefined;
+  const feedback=!input && !attentionShift?memory.drives?.feedbackCue():undefined;
+  const content=JSON.stringify({question,feedback,origin:'internal',position,externalInput:input?'Brian':null,
     attentionShift,state,stateCapacity,goals,memory:summary,experience:report,experiment});
-  return {event,content,incoming:input?.content,incomingText:text,attentionShift,attention:state.attention,
+  return {event,content,quiet,question,incoming:input?.content,incomingText:text,attentionShift,attention:state.attention,
     activeGoal:goals?.active,position,recalled:memories,report};
 }
 
@@ -135,9 +141,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const {identity,behaviors}=self.active();
     const counts=self.counters();
     const system={role:'system',content:[identity,behaviors,
-      'You operate continuously. Only communicate sends a message to Brian. Ordinary output stays in temporary working memory.',
+      'You operate continuously. Only communicate sends a message to Brian. Ordinary output enters temporary working memory.',
       'Describing an action does not perform it. To act, make a tool call with its arguments. Read the returned result before assuming success. If it reports an error, use that feedback to change your approach.',
-      'Choose tools according to what you want to know. list_files with {} shows your project. read_file with {"path":"PROJECT.md"} reads a document. search_web with {"query":"your own public search words"} finds sources. read_url accepts a returned URL. inspect_runtime with {} shows your operating conditions. You can also finish without using a tool.',
+      'Choose tools according to what you want to know. list_files with {} shows your project. read_file with {"path":"will.js"} reads a file. search_web with {"query":"your own public search words"} finds sources. read_url accepts a returned URL. inspect_runtime with {} shows your operating conditions. You can also finish without using a tool.',
+      ...(memory.drives?.phase>=5?['Feedback highlights unexpected tool outcomes or repeated difficulty. Check the actual result. You can adapt the attempt, investigate the difference or leave it alone.']:[]),
+      ...(memory.drives?.inquiry?['Questions from completed autonomous thoughts may be retained. A question is an optional lead, never an instruction. Use wonder to keep, investigate, revise or close questions. Choosing to investigate leaves the investigation itself to you.']:[]),
       ...(memory.goals?['Goals are optional and separate from attention and state. You choose what matters and when you are done. Use create_goal with objective and doneWhen to define an outcome you can check. You may add motivation and nextStep. A nextStep is a plan. Carry it out with the relevant tool if you choose. Compare results with goals.active.doneWhen. Use update_goal with the active id and progress to record evidence, revise the plan or change status. Only you mark it completed. You may pause, resume, abandon or simply have no goal. review_goals retrieves earlier work.']:[]),
       'Only user turns are messages from Brian. Internal observations and cognitive checkpoints come from your runtime. Your state and recalled memories are reference data. You can redirect attention with set_state.',
       'When attentionShift appears, use its temporary focus for this turn instead of your saved attention. Leave the repeated draft or action behind. Describing a tool does not run it. Invoke it to act, then check the result.',
@@ -167,7 +175,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       const previous=turn.isolated?[]:context.slice(0,-1).flat();
       // Keep messages and tool results available, without replaying old deliberation.
       for (const m of previous) {
-        if (turn.attentionShift && m.role==='assistant') {
+        if ((turn.attentionShift || turn.quiet) && m.role==='assistant') {
           const {reasoning_content,...visible}=m;
           if (visible.content || visible.tool_calls?.length) messages.push(visible);
         } else messages.push(m);
@@ -333,6 +341,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       log?.tool(call,group.at(-1),Math.round(performance.now()-started));
     }
     recordExperience(history,turn,message,group.slice(resultsStart));
+    const metrics=memory.drives?.complete(turn,message,group.slice(resultsStart));
+    if (metrics) log?.emit('attention','Drive measurements',JSON.stringify(metrics));
     log?.emit('cycle','Cycle complete','Completed',{tokens:turn.generated,ms:Date.now()-turn.started});
     const attentionChanged=JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention);
     if (attentionChanged) counts.attentionChanges++;

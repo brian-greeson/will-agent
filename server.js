@@ -1,12 +1,24 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, openSync } from 'node:fs';
+import { accessSync, closeSync, constants, lstatSync, openSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
 
-const runtime = fileURLToPath(new URL('./gemma/.runtime/llama-b13793', import.meta.url));
-const executable = join(runtime, 'llama-server');
+export const bundledRuntime = join(import.meta.dirname,'gemma/.runtime/llama-b13793');
+export const runtimeRoot = join(homedir(),'.local/lib/llama.cpp');
+
+// Pin the binary and its shared libraries to the same build for this launch.
+// Keep the bundled fallback until the first successful migration.
+export function runtimeDirectory(override=process.env.LLAMA_CPP_HOME,root=runtimeRoot,bundle=bundledRuntime) {
+  const current=join(root,'current');
+  const selected=override || (lstatSync(current,{throwIfNoEntry:false}) ? current : bundle);
+  if (!isAbsolute(selected)) throw Error('LLAMA_CPP_HOME must be an absolute path.');
+  const runtime=realpathSync(selected);
+  accessSync(join(runtime,'llama-server'),constants.X_OK);
+  return runtime;
+}
+
 const data = '/models/gemma4-12b-abliterated';
 
 function check(program, args, message, options = {}) {
@@ -44,6 +56,8 @@ async function waitForServer(url, signal) {
 // Keep one lock across startup, inference and shutdown. flock receives
 // a duplicate of the open file description, so its lock outlives the utility.
 export async function withServer(model, runAgent) {
+  const runtime=runtimeDirectory();
+  const executable=join(runtime,'llama-server');
   const {hostname, port, origin} = new URL(model.baseUrl);
   if (hostname !== '127.0.0.1' || !port) throw new Error('Expected a local llama.cpp endpoint.');
   check('mountpoint', ['-q', '/models'], 'Model SSD is not mounted.');

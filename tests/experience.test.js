@@ -52,6 +52,7 @@ test('recurrent terms demote familiar matches within the recall candidates',()=>
 test('automatic recall rests and recovers without changing explicit recall or Brian input',async t=>{
   const memory=openMemory(':memory:');
   t.after(()=>memory.close());
+  memory.setState('attention','Introspection');
   memory.remember('Introspection');
   const saved=memory.get(1);
   const controller=new AbortController();

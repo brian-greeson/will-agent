@@ -5,7 +5,7 @@ import {hash} from 'node:crypto';
 const ignore=new Set(('about after again also another because before being between could doing first from have into just more much must need next only other should some such than that their them then there these they think this through want what when where which will with would '+
   'actually brian content current cycle attention focus internal position reasoning result statecapacity tool using value').split(' '));
 
-function terms(text) {
+export function terms(text) {
   const counts=new Map();
   for (const word of text.slice(-6000).normalize('NFKC').toLowerCase().match(/\p{L}{4,}/gu)??[]) {
     if (!ignore.has(word)) counts.set(word,(counts.get(word)??0)+1);

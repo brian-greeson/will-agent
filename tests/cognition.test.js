@@ -26,7 +26,7 @@ test('automatic recall distinguishes stored memories from current matches',async
       assert.equal(externalInput,cycle?'Brian':null);
       assert.deepEqual(messages.filter(m=>m.role==='user'),cycle?[{role:'user',content:'Exploration'}]:[]);
       assert.equal(summary.totalStored,2);
-      assert.equal(summary.recallQuery,cycle?'Introspection Exploration':'Introspection');
+      assert.equal(summary.recallQuery,cycle?'Exploration':'');
       assert.deepEqual(summary.spontaneousRecall.map(m=>m.id),cycle?[1,2]:[]);
       return {message:{role:'assistant',content:'done'}};
     }});
@@ -85,6 +85,7 @@ for (const copies of [0,3]) {
   test('identical reinforcement calls respect repetitionCopies='+copies,async t=>{
     const memory=openMemory(':memory:');
     t.after(()=>memory.close());
+    memory.setState('attention','Introspection');
     memory.remember('Introspection');
     memory.setState('repetitionCopies',copies);
     const saved=memory.inspect().state;

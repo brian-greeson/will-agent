@@ -66,6 +66,11 @@ export function createTools(memory,communicate,self) {
         } catch { throw Error('Visitor statistics unavailable.'); }
       })
     ]:[]),
+    ...(memory.drives?.inquiry?[
+      tool('wonder','ask with question, list open questions (optional id for next page), or supply id to investigate, revise with question, resolve with answer, or abandon. Use up to 300 characters per field.',
+        {action:{...text,enum:['ask','list','investigate','revise','resolve','abandon']},id,question:text,answer:text},
+        ['action'],memory.drives.inquiry.wonder)
+    ]:[]),
     ...(memory.goals?[
       tool('create_goal','Choose your own objective and definition of done. Optional motivation and nextStep. Up to 500 characters per field. One active goal at a time. Returns its id.',
         goalFields,['objective','doneWhen'],a=>memory.goals.create(a)),

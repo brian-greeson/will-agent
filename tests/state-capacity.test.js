@@ -18,6 +18,7 @@ test('state capacity tracks serialized edits and allows gradual recovery without
     else process.env.WILL_OUTPUT_LIMIT_FILE=previous;
     rmSync(dir,{recursive:true,force:true});
   });
+  memory.setState('attention','Introspection');
   memory.setState('quoted','"🌿"');
   const used=JSON.stringify({...memory.inspect().state,note:''}).length;
   const full=memory.setState('note','x'.repeat(2048-used));
