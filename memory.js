@@ -1,4 +1,21 @@
 import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {openGoals} from './goals.js';
+
+function stateLimit() {
+  const file=process.env.WILL_OUTPUT_LIMIT_FILE;
+  if (file) {
+    try {
+      const n=Number(readFileSync(file+'.state','utf8'));
+      if (Number.isInteger(n) && n>=256 && n<=8192) return n;
+    } catch { /* The optional workstation setting may be absent. */ }
+  }
+  return 2048;
+}
+
+function capacity(used,maximum) {
+  return {maximum,used,remaining:Math.max(0,maximum-used),overBy:Math.max(0,used-maximum)};
+}
 
 export const defaults = Object.freeze({
   step:1, decay:0.05, reinforcement:1, association:0.5, spreadCutoff:0.05, impact:1, spontaneous:3, fade:0.5,
@@ -28,12 +45,14 @@ export function checkSchema(db,allowEmpty=false) {
   const names=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
     .all().map(row=>row.name).sort();
   if (allowEmpty && !names.length) return;
-  if (names.join(',')!=='will_associations,will_internal,will_memories')
+  if (!['will_associations,will_internal,will_memories',
+        'will_associations,will_goal_events,will_goals,will_internal,will_memories'].includes(names.join(',')))
     throw Error('Expected a Will memory database.');
 }
 
 export function openMemory(path) {
   const db=new DatabaseSync(path);
+  let goals;
   try {
     checkSchema(db,true);
     db.exec(`
@@ -54,6 +73,7 @@ export function openMemory(path) {
         strength REAL, PRIMARY KEY(a,b), CHECK(a<b)
       );
     `);
+    goals=openGoals(db);
   } catch (error) { db.close(); throw error; }
 
   function inspect() {
@@ -83,10 +103,15 @@ export function openMemory(path) {
     return position;
   }
   function setState(key,value) {
-    const state={...inspect().state,[text(key)]:value};
+    const {state}=inspect();
+    const used=JSON.stringify(state).length;
+    const maximum=stateLimit();
     // JSON omits undefined keys, so removing a variable leaves no tombstone.
-    db.prepare('UPDATE will_internal SET state=?').run(json(state,2048,'Combined internal state'));
-    return {key,value};
+    const encoded=JSON.stringify({...state,[text(key)]:value});
+    if (encoded.length>maximum && encoded.length>=used)
+      throw Error(`State unchanged. Using ${used}/${maximum} JSON characters. This edit would use ${encoded.length}. Shorten a value with set_state or remove an obsolete key with remove_state before retrying.`);
+    db.prepare('UPDATE will_internal SET state=?').run(encoded);
+    return {key,value,stateCapacity:capacity(encoded.length,maximum)};
   }
 
   const record=row=>({...row,source:JSON.parse(row.source)});
@@ -220,7 +245,8 @@ export function openMemory(path) {
       return result;
     };
   }
-  return {inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
+  return {goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
+    stateCapacity:(state=inspect().state)=>capacity(JSON.stringify(state).length,stateLimit()),
     count:()=>db.prepare('SELECT count(*) AS total FROM will_memories').get().total,
     remember,revise,forget,associate,reinforce,close:()=>db.close(),
     get:timed('byId',get),recall:timed('recall',recall),review:timed('review',review),

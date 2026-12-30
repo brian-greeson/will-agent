@@ -18,12 +18,14 @@ test('manual snapshots restore memory and state, with rollback after interruptio
   const memory=store.open();
   memory.remember('First');
   memory.setState('attention','Learning');
+  memory.goals.create({objective:'Learn',doneWhen:'One observation'});
   await store.save('baseline',store.readConfig());
   await assert.rejects(store.save('baseline',store.readConfig()),/already exists/);
   assert.throws(()=>store.load('../bad'));
   const target=store.load('baseline');
   assert.throws(()=>store.replace(target),/in use/);
   memory.remember('Later');
+  memory.goals.update({id:1,status:'completed',progress:'Observed a change'});
   memory.removeState('attention');
   memory.close();
   writeFileSync(join(base,'personality/identity.md'),'changed');
@@ -38,10 +40,13 @@ test('manual snapshots restore memory and state, with rollback after interruptio
   assert.equal(store.readConfig().identity,'changed');
   const recovered=store.open();
   assert.equal(recovered.recall().length,2);
+  assert.equal(recovered.goals.review({id:1}).goal.status,'completed');
   assert.deepEqual(recovered.inspect().state,{});
   recovered.close();
   const restored=await store.restore(target,store.open);
   assert.equal(restored.inspect().state.attention,'Learning');
+  assert.equal(restored.goals.summary().active.id,1);
+  assert.equal(restored.goals.review({id:1}).progress.length,1);
   assert.deepEqual(restored.recall().map(r=>r.content),['First']);
   restored.close();
   assert.equal(store.readConfig().identity,'original');

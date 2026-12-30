@@ -40,7 +40,57 @@ export function repeating(text,copies) {
   return false;
 }
 
-async function readStream(response,preview,copies) {
+// Catch reasoning that repeatedly edits the same passage. Compare consecutive
+// blocks against the newest one, counting occurrences so a short refrain alone
+// cannot dominate an otherwise varied block.
+export function revising(text,copies) {
+  const size=96;
+  if (!copies || text.length<size*copies*2) return false;
+  const words=text.slice(-size*copies*16).toLowerCase().match(/[\p{L}\p{N}]+/gu)??[];
+  if (words.length<size*copies) return false;
+  function phrases(end) {
+    const counts=new Map();
+    for (let i=end-size;i<=end-5;i++) {
+      const phrase=words.slice(i,i+5).join(' ');
+      counts.set(phrase,(counts.get(phrase)??0)+1);
+    }
+    return counts;
+  }
+  const latest=phrases(words.length);
+  for (let block=1;block<copies;block++) {
+    let matches=0;
+    for (const [phrase,count] of phrases(words.length-size*block))
+      matches+=Math.min(count,latest.get(phrase)??0);
+    if (matches<0.65*(size-4)) return false;
+  }
+  return true;
+}
+
+// llama.cpp requires the content field even when only reasoning was streamed.
+// Normalize older working history as well as newly generated messages.
+export function normalizeMessage(message) {
+  if (message.role!=='assistant' || message.tool_calls?.length) return message;
+  if (message.content!=null && !message.tool_calls) return message;
+  const {tool_calls,...rest}=message;
+  return {...rest,content:message.content??''};
+}
+
+export function inferenceError(status,body,limit) {
+  const detail=body?.error??body;
+  const type=typeof detail?.type==='string'?detail.type.replace(/[^\w.-]/g,'').slice(0,80):'';
+  const raw=typeof detail==='string'?detail:detail?.message;
+  // Keep the diagnostic line, never dump the request, template trace or full body.
+  const reason=typeof raw==='string'?raw.trim().split(/[\r\n]/,1)[0]
+    .replace(/[\x00-\x1f\x7f]/g,' ').replace(/data:[^\s]+/gi,'[media]').slice(0,500):'';
+  const error=Error(`llama.cpp HTTP ${status}${type?' '+type:''}: ${reason||'No error detail returned.'}`);
+  Object.assign(error,{status,limit,type,transient:[408,429,500,502,503,504].includes(status)});
+  if (type==='exceed_context_size_error' || /exceed.*context|context.*exceed/i.test(raw))
+    error.code='context_overflow';
+  else if (status===400 || status===422) error.code='invalid_request';
+  return error;
+}
+
+async function readStream(response,preview,copies,limit) {
   let checked=0;
   const message={role:'assistant'};
   let pending='',finish_reason,usage;
@@ -55,7 +105,7 @@ async function readStream(response,preview,copies) {
         return {choices:[{message,finish_reason}],usage};
       }
       const event=JSON.parse(data);
-      if (event.error) throw Error('Interrupted generation.');
+      if (event.error) throw inferenceError(event.error.code||500,event,limit);
       usage=event.usage??usage;
       const choice=event.choices?.[0], delta=choice?.delta??{};
       finish_reason=choice?.finish_reason??finish_reason;
@@ -71,7 +121,8 @@ async function readStream(response,preview,copies) {
       }
       preview?.(delta.content,event.timings,delta.reasoning_content);
       if (copies && ++checked%32===0 && !message.tool_calls &&
-          repeating(message.content || message.reasoning_content || '',copies)) {
+          (repeating(message.content || message.reasoning_content || '',copies) ||
+           (!message.content && revising(message.reasoning_content??'',copies)))) {
         const t=event.timings;
         const usage=t && {completion_tokens:t.predicted_n,total_tokens:t.prompt_n+t.cache_n+t.predicted_n};
         return {choices:[{message,finish_reason:'repetition'}],usage};
@@ -86,7 +137,7 @@ export async function infer(messages,tools,signal,preview,{checkpoint=false,copi
   const stream=!!(preview || copies);
   const last=messages.at(-1);
   const body=JSON.stringify({
-    model:model.id,messages,max_tokens:limit,stream,
+    model:model.id,messages:messages.map(normalizeMessage),max_tokens:limit,stream,
     ...(checkpoint && {chat_template_kwargs:{enable_thinking:false}}),
     ...(stream && {stream_options:{include_usage:true},timings_per_token:true}),
     ...(last?.role==='assistant' && {
@@ -106,30 +157,28 @@ export async function infer(messages,tools,signal,preview,{checkpoint=false,copi
     });
     response.setEncoding('utf8');
     if (response.statusCode===200 && stream && response.headers['content-type']?.includes('text/event-stream'))
-      result=await readStream(response,preview,copies);
+      result=await readStream(response,preview,copies,limit);
     else {
       let json='';
       for await (const chunk of response) json+=chunk;
-      result=JSON.parse(json);
+      try { result=JSON.parse(json); }
+      catch (error) {
+        if (response.statusCode===200) throw error;
+        result=json;
+      }
     }
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || error.status) throw error;
     if (!(error instanceof SyntaxError) || [408,429].includes(response?.statusCode) || response?.statusCode>=500)
       throw Object.assign(Error('Inference unavailable.',{cause:error}),{transient:true});
     throw error;
   }
-  if (response.statusCode!==200) {
-    const error=Error('llama.cpp request failed (HTTP '+response.statusCode+').');
-    if (result.error?.type==='exceed_context_size_error' || /exceed.*context|context.*exceed/i.test(result.error?.message))
-      error.code='context_overflow';
-    else error.transient=[408,429,500,502,503,504].includes(response.statusCode);
-    throw error;
-  }
+  if (response.statusCode!==200) throw inferenceError(response.statusCode,result,limit);
   const choice=result.choices?.[0];
   if (preview && response.headers['content-type']?.includes('application/json'))
     preview(choice?.message?.content,result.timings,choice?.message?.reasoning_content);
   if (choice?.message?.role!=='assistant') throw Error('Invalid llama.cpp response.');
-  return {message:choice.message,finish_reason:choice.finish_reason,usage:result.usage,limit};
+  return {message:normalizeMessage(choice.message),finish_reason:choice.finish_reason,usage:result.usage,limit};
 }
 
 export async function parseInput(line){

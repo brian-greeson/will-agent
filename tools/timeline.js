@@ -14,6 +14,9 @@ export function timeline(send,turn) {
     catch { /* A missing observer cannot halt a cycle. */ }
   }
   function begin(input) {
+    if (turn.report?.possibleStagnation || turn.report?.coolingMatches)
+      emit('attention','Experience summary',JSON.stringify(turn.report));
+    if (turn.attentionShift) emit('attention','Attention shift',turn.attentionShift.reason+' · '+turn.attentionShift.focus);
     if (input) emit('messages','Brian → Will',turn.event.slice(7)||'Media attachment');
     if (turn.recalled?.length) emit('memory','Spontaneous recall',
       turn.recalled.map(m=>'#'+m.id+' · '+m.content).join('\n'),{ids:turn.recalled.map(m=>m.id)});

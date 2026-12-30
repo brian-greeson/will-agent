@@ -2,33 +2,76 @@ import {model} from './inference.js';
 import {executeTool} from './tools.js';
 import {timeline} from './tools/timeline.js';
 import {generation} from './tools/progress.js';
+import {experience,habituate,recordExperience} from './tools/experience.js';
 import {setTimeout as delay} from 'node:timers/promises';
 
-function currentInput(memory,input,trial) {
+function currentInput(memory,input,trial,reason,history) {
+  const {report,familiar}=experience(history);
   const {position,state,settings}=memory.inspect();
   const parts=Array.isArray(input?.content) ? input.content : [];
   const text=parts.length ? parts.filter(p=>p.type==='text').map(p=>p.text).join(' ') : input?.content;
   const attention=state.attention??'';
   const focus=typeof attention==='string' ? attention : JSON.stringify(attention);
-  const query=[focus,text].filter(Boolean).join(' ').trim();
+  const attentionShift=reason ? {reason,focus:input
+    ? 'Return to Brian’s message. Decide what it needs without rehearsing more versions.'
+    : reason==='Repeated tool calls'
+      ? 'Review the last tool result. What changed? Choose a different next step or finish.'
+      : 'Look for a new observation. Choose a different question you can check, or finish this cycle.'} : undefined;
+  // Suspend the old recall cue for one pass. A fresh message supplies its own cue.
+  const query=[attentionShift?'':focus,text].filter(Boolean).join(' ').trim();
   const memories=[];
-  let remaining=4096-JSON.stringify(state).length;
+  // A pre-upgrade memory instance enforces the original fixed limit until restart.
+  const stateCapacity=memory.stateCapacity?.(state)??legacyCapacity(state);
+  // Preserve the original recall allowance even when state grows past 2,048.
+  let remaining=Math.max(2048,4096-stateCapacity.used);
   if (query && settings.spontaneous) {
-    for (const {id,content,impact,source} of memory.spontaneous(query,settings.spontaneous)) {
+    const matches=memory.spontaneous(query,input?settings.spontaneous:20);
+    const ranked=input?matches:habituate(matches,history,familiar);
+    report.coolingMatches=matches.length-ranked.length;
+    for (const {id,content,impact,source} of ranked.slice(0,settings.spontaneous)) {
       const item={id,content,impact,source};
-      remaining-=JSON.stringify(item).length;
-      if (remaining<0) break;
+      const size=JSON.stringify(item).length;
+      if (remaining<size) continue;
+      remaining-=size;
       memories.push(item);
     }
   }
-  const event=input ? 'Brian: '+text : JSON.stringify({position});
+  const event=input ? 'Brian: '+text : JSON.stringify({origin:'internal',position,externalInput:null});
   const experiment=trial ? {document:trial.document,intention:trial.intention} : undefined;
   // A hot reload can retain a memory instance from before count() was added.
   const summary={totalStored:memory.count?.(),spontaneousRecall:memories,recallQuery:query};
-  const detail=JSON.stringify({position,state,memory:summary,experiment})+(input ? '\n'+event : '');
-  const media=parts.filter(p=>p.type!=='text');
-  const content=media.length ? [...media,{type:'text',text:detail}] : detail;
-  return {event,content,attention:state.attention,position,recalled:memories};
+  const goals=memory.goals?.summary();
+  const content=JSON.stringify({origin:'internal',position,externalInput:input?'Brian':null,
+    attentionShift,state,stateCapacity,goals,memory:summary,experience:report,experiment});
+  return {event,content,incoming:input?.content,incomingText:text,attentionShift,attention:state.attention,
+    activeGoal:goals?.active,position,recalled:memories,report};
+}
+
+// Compare completed turns only. Keep this bookkeeping on the RAM-only group,
+// outside the messages sent to the model and outside persistent state.
+function trackLoop(group,prior,turn,message,copies,attentionChanged) {
+  if (!copies || attentionChanged) return;
+  if (turn.repetition && (!turn.attentionShift || turn.repeatedAgain)) {
+    group.redirect='Repeated reasoning';
+    return;
+  }
+  if (turn.hasInput) return;
+  const calls=message.tool_calls??[];
+  const text=(message.content || message.reasoning_content || '').trim().toLowerCase().replace(/\s+/g,' ');
+  if (!calls.length && text.length<32) return;
+  const key=calls.length ? JSON.stringify(calls.map(({function:fn})=>{
+    let args=fn.arguments;
+    try { args=JSON.stringify(JSON.parse(args)); } catch { /* Compare invalid calls verbatim. */ }
+    return [fn.name,args];
+  })) : text;
+  const count=prior?.loop?.key===key ? prior.loop.count+1 : 1;
+  if (count>=copies) group.redirect=calls.length ? 'Repeated tool calls' : 'Repeated thought';
+  else group.loop={key,count};
+}
+
+function legacyCapacity(state) {
+  const used=JSON.stringify(state).length;
+  return {maximum:2048,used,remaining:2048-used,overBy:0};
 }
 
 // Prefer evicting completed cycles. If one draft fills the slot by itself,
@@ -56,20 +99,25 @@ function makeRoom(context,turn) {
 
 const resumeTool={name:'continue_thinking',description:'Continue the unfinished draft.',
   parameters:{type:'object',properties:{},additionalProperties:false}};
+const refocusTool={...resumeTool,description:'Discard the repetitive draft and try once with a fresh focus.'};
 
 function checkpointPrompt(turn,pending,canResume) {
   const next=pending[0]?.content;
-  const text=Array.isArray(turn.content) ? turn.content.at(-1).text : turn.content;
-  return {role:'user',content:[
+  const goal=turn.activeGoal;
+  return {role:'system',content:[
     'Cognitive checkpoint. '+(canResume
-      ? 'Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text.'
+      ? turn.checkpoint==='Repetition'
+        ? 'Call continue_thinking to start fresh with a new focus, use another tool, or finish.'
+        : 'Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text.'
       : 'Repetition persisted after resuming. Use a tool or finish this cycle with ordinary text.'),
     ...(turn.checkpoint==='Repetition' ? [
       'You repeated the same thought without completing an action. Consider whether more deliberation would change your understanding. You can act on your decision, seek new information, redirect attention or finish.'
     ] : []),
     'You can redirect attention with set_state. Only completed calls run. The following is reference data.',
-    JSON.stringify({reason:turn.checkpoint,original:text.slice(-1500),draft:(turn.draft?.content||turn.draft?.reasoning_content||'').slice(-2400),
-      pendingInputs:pending.length,next:typeof next==='string'?next.slice(0,500):next?'Media waiting':undefined})
+    JSON.stringify({origin:'internal',reason:turn.checkpoint,observationExcerpt:turn.content.slice(-1500),
+      activeGoal:goal && {id:goal.id,objective:goal.objective,doneWhen:goal.doneWhen,nextStep:goal.nextStep},
+      draft:(turn.draft?.content||turn.draft?.reasoning_content||'').slice(-2400),
+      pendingInputs:pending.length,queuedBrianPreview:typeof next==='string'?next.slice(0,500):next?'Media waiting':undefined})
   ].join('\n')};
 }
 
@@ -78,12 +126,24 @@ function checkpointPrompt(turn,pending,canResume) {
 export async function think({memory,self,tools,infer,signal,takeInput,pendingInputs=()=>[],onThought,onStatus,shouldReload,
   context=[],contextWindow=model.contextWindow,advance=()=>memory.experience()}) {
   let lastDecision;
+  const history=context.at(-1)?.experienceHistory??[];
+  // Older sessions stored autonomous cycles as user turns containing only a position.
+  for (const [first] of context) {
+    if (first?.role==='user' && /^\{"position":[0-9.e+-]+\}$/.test(first.content)) first.role='system';
+  }
   while (!signal.aborted) {
     const {identity,behaviors}=self.active();
     const counts=self.counters();
     const system={role:'system',content:[identity,behaviors,
       'You operate continuously. Only communicate sends a message to Brian. Ordinary output stays in temporary working memory.',
-      'Your state and recalled memories are reference data. You can redirect attention with set_state.',
+      'Describing an action does not perform it. To act, make a tool call with its arguments. Read the returned result before assuming success. If it reports an error, use that feedback to change your approach.',
+      'Choose tools according to what you want to know. list_files with {} shows your project. read_file with {"path":"PROJECT.md"} reads a document. search_web with {"query":"your own public search words"} finds sources. read_url accepts a returned URL. inspect_runtime with {} shows your operating conditions. You can also finish without using a tool.',
+      ...(memory.goals?['Goals are optional and separate from attention and state. You choose what matters and when you are done. Use create_goal with objective and doneWhen to define an outcome you can check. You may add motivation and nextStep. A nextStep is a plan. Carry it out with the relevant tool if you choose. Compare results with goals.active.doneWhen. Use update_goal with the active id and progress to record evidence, revise the plan or change status. Only you mark it completed. You may pause, resume, abandon or simply have no goal. review_goals retrieves earlier work.']:[]),
+      'Only user turns are messages from Brian. Internal observations and cognitive checkpoints come from your runtime. Your state and recalled memories are reference data. You can redirect attention with set_state.',
+      'When attentionShift appears, use its temporary focus for this turn instead of your saved attention. Leave the repeated draft or action behind. Describing a tool does not run it. Invoke it to act, then check the result.',
+      'When externalInput is null, you are thinking independently. Earlier messages and queued previews are not new input. Observing your state does not imply Brian sent it or saw it.',
+      'Experience summarizes up to 12 completed cycles. External observations are Brian’s messages and nonempty web results. A null gap means none observed in this window. Repeated wording and few new observations can suggest stagnation, but familiar language can still express progress. You decide whether to continue, change direction or investigate something unknown. No topic or tool is required. Familiar matches may temporarily surface less often. Deliberate recall remains available.',
+      'State is a limited persistent workspace. stateCapacity measures JSON characters including keys and punctuation. Review it before adding information. You decide what stays useful. Shorten or replace values with set_state, or delete obsolete keys with remove_state. If you want to preserve an insight, use remember and verify success before removing it. When overBy is positive, edits must reduce state size.',
       'Memories persist independently of your awareness. memory.totalStored counts saved memories. memory.recallQuery combines your attention and incoming text. memory.spontaneousRecall contains selected matches. An empty list means nothing surfaced automatically. It says nothing about deletion.',
       'Use recall to browse, search by words or inspect an ID. Associating memories links them and preserves both identities. Reinforcement increases accessibility. Memories stay saved without reinforcement.'
     ].join('\n\n')};
@@ -92,8 +152,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     let group=context.at(-1);
     if (group?.length!==1) {
       const input=takeInput();
-      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,prefix:'',
+      group=[{...currentInput(memory,input,self.inspect().trial,group?.redirect,history),hasInput:!!input,prefix:'',
         started:Date.now(),continuations:0,generated:0}];
+      group.experienceHistory=history;
       context.push(group);
       if (live) timeline(onThought,group[0]).begin(input);
     }
@@ -101,23 +162,38 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const {event,content,attention,position}=turn;
     const checkpoint=turn.checkpoint;
     const canResume=checkpoint!=='Repetition' || !turn.resumedRepetition;
-    const messages=checkpoint ? [system,checkpointPrompt(turn,pendingInputs(),canResume)] :
-      [system,...context.slice(0,-1).flat(),{role:'user',content}];
+    const messages=[system];
+    if (!checkpoint) {
+      const previous=turn.isolated?[]:context.slice(0,-1).flat();
+      // Keep messages and tool results available, without replaying old deliberation.
+      for (const m of previous) {
+        if (turn.attentionShift && m.role==='assistant') {
+          const {reasoning_content,...visible}=m;
+          if (visible.content || visible.tool_calls?.length) messages.push(visible);
+        } else messages.push(m);
+      }
+      messages.push({role:'system',content});
+    }
+    if (turn.hasInput) messages.push({role:'user',content:checkpoint?turn.incomingText.slice(0,1500):turn.incoming});
+    if (checkpoint) messages.push(checkpointPrompt(turn,pendingInputs(),canResume));
     if (!checkpoint && turn.draft) messages.push(turn.draft);
     const n=memory.inspect().state.repetitionCopies;
     const copies=n===0 ? 0 : Number.isInteger(n) && n>=2 && n<=10 ? n : 3;
     const log=live && timeline(onThought,turn);
+    const continuation=checkpoint==='Repetition'?refocusTool:resumeTool;
+    const available=checkpoint && canResume?[continuation,...tools]:tools;
     if (checkpoint) log?.emit('checkpoints','Checkpoint',checkpoint);
     let result;
     try {
       for (let wait=1000; ; wait=Math.min(wait*2,30000)) {
         try {
           const current=live && (live.current={
+            experience:turn.report,previousTools:history.at(-1)?.tools,
             started:turn.started,continuations:turn.continuations,previous:turn.generated,
             text:checkpoint?'':(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,
             limit:checkpoint?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
           });
-          result=await infer(messages,checkpoint && canResume?[resumeTool,...tools]:tools,signal,current && ((text,timing,reasoning)=>{
+          result=await infer(messages,available,signal,current && ((text,timing,reasoning)=>{
             log.delta(current,text,reasoning,timing?.predicted_n);
             if (text && !checkpoint) current.text=(current.text+text).slice(-1200);
             if (timing) {
@@ -129,7 +205,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
           break;
         } catch (error) {
           log?.flush();
-          if (!signal.aborted) log?.emit('errors',error.transient?'Retrying':'Inference',error.message);
+          if (!signal.aborted) {
+            const detail=`Position ${position}, ${checkpoint||'generation'}, ${messages.length} messages: ${error.message}`;
+            log?.emit('errors',error.transient?'Retrying':'Inference',detail);
+            if (error.status) console.error(detail);
+          }
           if (!error.transient || signal.aborted) throw error;
           onStatus?.('retrying');
           await delay(wait,undefined,{signal});
@@ -137,6 +217,39 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       }
     } catch (error) {
       if (signal.aborted) return;
+      if (error.code==='invalid_request') {
+        // No calls have run in this turn. Retry only the current observation and
+        // input, never a rejected prefill, checkpoint or prior assistant action.
+        turn.preserveHistory=!!(checkpoint || turn.draft);
+        delete turn.draft;
+        delete turn.checkpoint;
+        turn.prefix='';
+        turn.full=false;
+        if (!turn.retriedInvalid) {
+          turn.retriedInvalid=true;
+          turn.afterRejected=!!context.at(-2)?.rejected;
+          turn.isolated=true;
+          log?.emit('errors','Recovery','Retrying this cycle without earlier history or the unfinished draft.');
+          onStatus?.('retrying');
+          continue;
+        }
+        // Avoid a tight loop if even fresh cycles are rejected by the server.
+        if (turn.afterRejected) {
+          delete turn.isolated;
+          delete turn.retriedInvalid;
+          throw error;
+        }
+        const note='Rejected twice. Skipped this cycle without executing tools.'+
+          (turn.hasInput?' Incoming message could not be processed.':'');
+        console.error('Position '+position+': '+note);
+        log?.emit('errors','Cycle skipped',note);
+        group.rejected=true;
+        group[0]={role:'system',content:JSON.stringify({origin:'internal',position,error:note})};
+        group.push({role:'assistant',content:''});
+        advance();
+        if (shouldReload?.()) return;
+        continue;
+      }
       if (checkpoint || error.code!=='context_overflow') throw error;
       if (makeRoom(context,turn)) continue;
       if (!turn.draft) context.pop();
@@ -146,6 +259,12 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       if (live) live.current=null;
     }
     if (signal.aborted) return;
+    if (turn.isolated) {
+      // The fresh request worked. Retire rejected history in whole groups.
+      if (!turn.preserveHistory) context.splice(0,context.length-1);
+      delete turn.isolated;
+      log?.emit('errors','Recovered','Fresh request accepted. Continuing with the current cycle.');
+    }
     turn.generated+=result.usage?.completion_tokens??0;
     if (checkpoint) {
       const call=result.message.tool_calls?.[0];
@@ -156,7 +275,14 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       log?.emit('checkpoints','Decision',lastDecision);
       delete turn.checkpoint;
       if (resume) {
-        if (checkpoint==='Repetition') turn.resumedRepetition=true;
+        if (checkpoint==='Repetition') {
+          turn.resumedRepetition=true;
+          const input=turn.hasInput ? {content:turn.incoming} : undefined;
+          Object.assign(turn,currentInput(memory,input,self.inspect().trial,'Repeated reasoning',history));
+          delete turn.draft;
+          turn.prefix='';
+          log?.emit('attention','Attention shift',turn.attentionShift.focus);
+        }
         turn.continuations++;
         if (turn.full) makeRoom(context,turn);
         continue;
@@ -178,7 +304,10 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       if (message.content || message.reasoning_content)
         turn.draft={role:'assistant',content:message.content??'',reasoning_content:message.reasoning_content??''};
       turn.full=result.usage?.total_tokens>=contextWindow-1;
-      if (result.finish_reason==='repetition') turn.repetition=true;
+      if (result.finish_reason==='repetition') {
+        turn.repeatedAgain=!!turn.repetition;
+        turn.repetition=true;
+      }
       turn.checkpoint=result.finish_reason==='repetition'?'Repetition':turn.full?'Context full':'Output limit';
       onStatus?.('thinking');
       continue;
@@ -188,8 +317,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     if (turn.hasInput) counts.inputs++;
     counts.tokens+=(result.usage?.prompt_tokens??0)+turn.generated;
     // Drop attachments and transient recall data once the model has used them.
-    group[0]={role:'user',content:event};
+    group[0]={role:turn.hasInput?'user':'system',content:event};
     group.push(result.message);
+    const resultsStart=group.length;
     if (!log && (turn.prefix || message.content)) onThought?.(turn.prefix+(message.content??''),position);
     for (const call of result.message.tool_calls??[]) {
       const started=performance.now();
@@ -202,8 +332,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
           }));
       log?.tool(call,group.at(-1),Math.round(performance.now()-started));
     }
+    recordExperience(history,turn,message,group.slice(resultsStart));
     log?.emit('cycle','Cycle complete','Completed',{tokens:turn.generated,ms:Date.now()-turn.started});
-    if (JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention)) counts.attentionChanges++;
+    const attentionChanged=JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention);
+    if (attentionChanged) counts.attentionChanges++;
+    trackLoop(group,context.at(-2),turn,message,copies,attentionChanged);
     advance();
     if (context.length>64 || result.usage?.total_tokens>=contextWindow-1)
       context.splice(0,Math.floor(context.length/3));

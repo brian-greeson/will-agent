@@ -19,13 +19,97 @@ test('automatic recall distinguishes stored memories from current matches',async
     advance(){ if (++cycle===2) controller.abort(); },
     async infer(messages) {
       assert.match(messages[0].content,/stay saved without reinforcement/);
-      const summary=JSON.parse(messages.at(-1).content.split('\n')[0]).memory;
+      const observation=messages.at(cycle?-2:-1);
+      assert.equal(observation.role,'system');
+      const {origin,externalInput,memory:summary}=JSON.parse(observation.content);
+      assert.equal(origin,'internal');
+      assert.equal(externalInput,cycle?'Brian':null);
+      assert.deepEqual(messages.filter(m=>m.role==='user'),cycle?[{role:'user',content:'Exploration'}]:[]);
       assert.equal(summary.totalStored,2);
       assert.equal(summary.recallQuery,cycle?'Introspection Exploration':'Introspection');
       assert.deepEqual(summary.spontaneousRecall.map(m=>m.id),cycle?[1,2]:[]);
       return {message:{role:'assistant',content:'done'}};
     }});
 });
+
+test('reload preserves Brian history and keeps media separate from internal observations',async t=>{
+  const memory=openMemory(':memory:');
+  t.after(()=>memory.close());
+  const self=createSelf(import.meta.dirname,{identity:'Will',behaviors:''});
+  const controller=new AbortController();
+  const reply={role:'assistant',content:'done'};
+  const prior={role:'user',content:'Brian: earlier'};
+  const context=[[{role:'user',content:'{"position":134}'},reply],[prior,reply]];
+  const media=[{type:'image_url',image_url:{url:'data:image/png;base64,AAAA'}},{type:'text',text:'look'}];
+  let cycle=0;
+  await think({memory,self,context,tools:[],signal:controller.signal,
+    takeInput:()=>cycle ? undefined : {role:'user',content:media},
+    advance(){ if (++cycle===2) controller.abort(); },
+    async infer(messages) {
+      assert.equal(messages[1].role,'system');
+      assert.deepEqual(messages.filter(m=>m.role==='user'),[prior,{role:'user',content:cycle?'Brian: look':media}]);
+      if (cycle) {
+        assert.equal(JSON.parse(messages.at(-1).content).externalInput,null);
+        assert.doesNotMatch(JSON.stringify(messages),/image_url/);
+      }
+      return {message:reply};
+    }});
+});
+
+test('repetition retries with the original message, no draft and a fresh recall cue',async t=>{
+  const memory=openMemory(':memory:');
+  t.after(()=>memory.close());
+  const controller=new AbortController();
+  const self=createSelf(import.meta.dirname,{identity:'Will',behaviors:''});
+  let calls=0,inputs=0;
+  await think({memory,self,tools:[],signal:controller.signal,
+    takeInput(){ inputs++; return {content:'explore'}; },advance:()=>controller.abort(),
+    async infer(messages) {
+      if (++calls===1) return {finish_reason:'repetition',message:{role:'assistant',reasoning_content:'old draft'}};
+      if (calls===2) return {message:{role:'assistant',tool_calls:[{function:{name:'continue_thinking'}}]}};
+      assert.doesNotMatch(JSON.stringify(messages),/old draft/);
+      assert.deepEqual(messages.at(-1),{role:'user',content:'explore'});
+      const observation=JSON.parse(messages.at(-2).content);
+      assert.equal(observation.memory.recallQuery,'explore');
+      assert.equal(observation.attentionShift.reason,'Repeated reasoning');
+      return {message:{role:'assistant',content:'done'}};
+    }});
+  assert.equal(inputs,1);
+  assert.equal(calls,3);
+});
+
+for (const copies of [0,3]) {
+  test('identical reinforcement calls respect repetitionCopies='+copies,async t=>{
+    const memory=openMemory(':memory:');
+    t.after(()=>memory.close());
+    memory.remember('Introspection');
+    memory.setState('repetitionCopies',copies);
+    const saved=memory.inspect().state;
+    const self=createSelf(import.meta.dirname,{identity:'Will',behaviors:''});
+    const {tools}=createTools(memory,()=>{},self);
+    const controller=new AbortController();
+    let cycle=0;
+    await think({memory,self,tools,signal:controller.signal,takeInput:()=>undefined,
+      advance(){ if (++cycle===5) controller.abort(); },
+      async infer(messages) {
+        const observation=JSON.parse(messages.at(-1).content);
+        if (cycle===3 && copies) {
+          assert.equal(observation.attentionShift.reason,'Repeated tool calls');
+          assert.equal(observation.memory.recallQuery,'');
+          assert.equal(messages.filter(m=>m.role==='tool').length,3);
+          assert.doesNotMatch(JSON.stringify(messages),/prior reasoning/);
+        } else {
+          assert.equal(observation.attentionShift,undefined);
+          assert.equal(observation.memory.recallQuery,'Introspection');
+        }
+        if (cycle>=3) return {message:{role:'assistant',content:'done'}};
+        return {message:{role:'assistant',reasoning_content:'prior reasoning',
+          tool_calls:[{id:String(cycle),function:{name:'reinforce',arguments:'{"id":1}'}}]}};
+      }});
+    assert.deepEqual(memory.inspect().state,saved);
+    assert.equal(memory.get(1).recall_count,3);
+  });
+}
 
 for (const decision of ['continue_thinking','reinforce']) {
   test('second repetition blocks continuation and permits a completed action: '+decision,async t=>{
@@ -45,6 +129,7 @@ for (const decision of ['continue_thinking','reinforce']) {
         const call=name=>({id:'1',function:{name,arguments:name==='reinforce'?'{"id":1}':'{}'}});
         if (!checkpoint) return {finish_reason:'repetition',message:{
           role:'assistant',reasoning_content:'looping draft',tool_calls:[call('reinforce')]}};
+        assert.ok(messages.every(m=>m.role==='system'));
         assert.match(messages.at(-1).content,/repeated the same thought/);
         assert.equal(available.some(tool=>tool.name==='continue_thinking'),requests===2);
         return {message:{role:'assistant',tool_calls:[call(requests===2?'continue_thinking':decision)]}};
@@ -102,6 +187,8 @@ test('a full window continues the same cycle and executes only the finished call
     async infer(messages) {
       const last=messages.at(-1);
       if (messages.at(-1).content?.startsWith('Cognitive checkpoint')) {
+        assert.equal(last.role,'system');
+        assert.deepEqual(messages.filter(m=>m.role==='user'),[{role:'user',content:'hello'}]);
         assert.equal(sent.length,0);
         return {message:{role:'assistant',tool_calls:[{function:{name:'continue_thinking',arguments:'{}'}}]}};
       }
