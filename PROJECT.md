@@ -169,9 +169,13 @@ Will can change his attention and memory settings. He cannot yet modify his sour
 
 ### Running locally
 
-From the project directory, run `npm start` with Node.js 26. No npm packages are required. The launcher uses the local llama.cpp build in `gemma/.runtime/llama-b13793` and the model and multimodal projector in `/models/gemma4-12b-abliterated`.
+Will uses Node.js 26, the local llama.cpp build in `gemma/.runtime/llama-b13793` and the model and projector in `/models/gemma4-12b-abliterated`. No npm packages are required.
 
-By default Will starts working immediately. For a standalone launch, `npm start -- --introduce` waits for your opening message and includes it in the first cycle. Use `/exit` to cancel before launch. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
+Will begins thinking as soon as the model is ready. No introduction or stored birth marker is required. Messages can arrive at any point.
+
+For remote startup, install `will.service` in the systemd user directory and `will-chat.conf` under `will-observe-relay.service.d/`. The unit uses the sibling Will Observe checkout's `relay/chat-terminal.sh`. Reload the user manager and restart only the relay to advertise the start control. Keep Will disabled at login for manual startup. In Will Observe, select **Start Will** on the live overview. Closing Observe leaves the service running.
+
+For a standalone session with the service stopped, run `npm start`. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
 
 ### Identity and behavior
 

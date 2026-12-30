@@ -1,0 +1,13 @@
+[Unit]
+Description=Will via Will Observe chat
+RequiresMountsFor=/models
+
+[Service]
+Environment=PATH=%h/.local/share/mise/installs/node/26/bin:/usr/bin:/bin
+ExecStart=/usr/bin/bash %h/source/will-observe/relay/chat-terminal.sh
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

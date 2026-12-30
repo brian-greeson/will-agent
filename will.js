@@ -19,14 +19,13 @@ const help=`/pause  /resume  /status  /exit
 /delete-snapshot NAME
 /image "path" [question]  /audio "path" [question]`;
 
-async function run(signal,introduction) {
+async function run(signal) {
   const store=createStore();
   store.recover();
   const term=createInterface({input:process.stdin,output:process.stdout,historySize:0,prompt:'Brian > '});
   term.on('SIGINT',()=>term.close());
   signal.addEventListener('abort',()=>term.close(),{once:true});
   const queue=[];
-  if (introduction) queue.push({role:'user',content:introduction});
   let editing=process.env.WILL_SELF_EDIT!=='0';
   let paused=false, controller, running, confirmation, session;
 
@@ -143,23 +142,7 @@ async function run(signal,introduction) {
 }
 
 if (import.meta.main) try {
-  let introduction;
-  if (process.argv.includes('--introduce')) {
-    const term=createInterface({input:process.stdin,output:process.stdout,historySize:0,prompt:'Brian > '});
-    console.log('Enter your introduction to start Will, or /exit to cancel.');
-    term.on('SIGINT',()=>term.close());
-    term.prompt();
-    for await (const input of term) {
-      const line=input.trim();
-      if (line==='/exit') break;
-      if (line && !line.startsWith('/')) { introduction=line; break; }
-      console.log('Enter a message or /exit.');
-      term.prompt();
-    }
-    term.close();
-  }
-  if (introduction || !process.argv.includes('--introduce'))
-    await withServer(model,signal=>run(signal,introduction));
+  await withServer(model,run);
 } catch (error) {
   console.error(error.message);
   process.exitCode=1;
