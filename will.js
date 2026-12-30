@@ -5,9 +5,13 @@ import {infer,model,parseInput} from './inference.js';
 import {withServer} from './server.js';
 import {createStore} from './storage.js';
 import {createTools} from './tools.js';
+import {createSelf} from './self.js';
 
 const help=`/pause  /resume  /status  /exit
 /state           Inspect internal state and memory settings
+/self            Inspect the active experiment and activity counters
+/self on|off     Allow or block changes for this session (off discards the trial)
+/self discard    Cancel the current experiment
 /recall [words]  Browse or search memories
 /snapshot NAME   Save memory, state, identity and behavior
 /snapshots       List manual snapshots
@@ -15,13 +19,15 @@ const help=`/pause  /resume  /status  /exit
 /delete-snapshot NAME
 /image "path" [question]  /audio "path" [question]`;
 
-async function run(signal) {
+async function run(signal,introduction) {
   const store=createStore();
   store.recover();
   const term=createInterface({input:process.stdin,output:process.stdout,historySize:0,prompt:'Brian > '});
   term.on('SIGINT',()=>term.close());
   signal.addEventListener('abort',()=>term.close(),{once:true});
   const queue=[];
+  if (introduction) queue.push({role:'user',content:introduction});
+  let editing=process.env.WILL_SELF_EDIT!=='0';
   let paused=false, controller, running, confirmation, session;
 
   function communicate(message) {
@@ -32,7 +38,8 @@ async function run(signal) {
   function open() {
     const config=store.readConfig();
     const memory=store.open();
-    return {config,memory,context:[],...createTools(memory,communicate),close:memory.close};
+    const self=createSelf(import.meta.dirname,config,editing);
+    return {config,memory,self,context:[],...createTools(memory,communicate,self),close:memory.close};
   }
   function start() {
     if (paused || controller || signal.aborted || !session) return;
@@ -85,6 +92,15 @@ async function run(signal) {
       case '/resume': paused=false; return console.log('Running.');
       case '/status': return console.log(paused?'Paused':'Running','•',queue.length,'queued •',session.context.length,'cycles in RAM');
       case '/state': return console.dir(session.memory.inspect(),{depth:null});
+      case '/self':
+        if (extra.length || (name && !['on','off','discard'].includes(name)))
+          throw Error('Usage: /self [on|off|discard]');
+        if (name) {
+          await interrupt();
+          if (name==='discard') session.self.discard();
+          else { editing=name==='on'; session.self.setEnabled(editing); }
+        }
+        return console.dir(session.self.inspect(),{depth:null});
       case '/recall': return console.dir(session.memory.recall(line.slice(cmd.length).trim()),{depth:null});
       case '/snapshots': return console.table(store.list());
       case '/snapshot':
@@ -127,7 +143,23 @@ async function run(signal) {
 }
 
 if (import.meta.main) try {
-  await withServer(model,run);
+  let introduction;
+  if (process.argv.includes('--introduce')) {
+    const term=createInterface({input:process.stdin,output:process.stdout,historySize:0,prompt:'Brian > '});
+    console.log('Enter your introduction to start Will, or /exit to cancel.');
+    term.on('SIGINT',()=>term.close());
+    term.prompt();
+    for await (const input of term) {
+      const line=input.trim();
+      if (line==='/exit') break;
+      if (line && !line.startsWith('/')) { introduction=line; break; }
+      console.log('Enter a message or /exit.');
+      term.prompt();
+    }
+    term.close();
+  }
+  if (introduction || !process.argv.includes('--introduce'))
+    await withServer(model,signal=>run(signal,introduction));
 } catch (error) {
   console.error(error.message);
   process.exitCode=1;

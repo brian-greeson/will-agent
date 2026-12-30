@@ -161,7 +161,7 @@ Will currently supports:
 - Temporary working context in RAM, with no conversation archive
 - SQLite storage for selected memories, their associations and internal state
 - Read-only exploration of project files and runtime settings
-- Configurable identity and behavioral instructions
+- Autonomous trials and adoption of identity and behavioral changes
 - Manual snapshots and restoration
 - Modular JavaScript application architecture
 
@@ -171,7 +171,15 @@ Will can change his attention and memory settings. He cannot yet modify his sour
 
 From the project directory, run `npm start` with Node.js 26. No npm packages are required. The launcher uses the local llama.cpp build in `gemma/.runtime/llama-b13793` and the model and multimodal projector in `/models/gemma4-12b-abliterated`.
 
-Will starts working immediately. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
+By default Will starts working immediately. For a standalone launch, `npm start -- --introduce` waits for your opening message and includes it in the first cycle. Use `/exit` to cancel before launch. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
+
+### Identity and behavior
+
+Will can try one complete replacement of `personality/identity.md` or `behaviors/core.md` at a time, including changing his core desire. The trial applies to the next cycle and stays in RAM. After experiencing the change, Will can adopt it without approval or discard it. Adoption replaces the file without a backup. Snapshots include only the adopted documents. Discarding a trial does not undo memories or other actions taken during it.
+
+`/self` shows the trial and activity counts. Will sees the same data through `inspect_runtime`. Counts cover cycles under the adopted documents and the current trial separately. Adoption makes the trial counts the new baseline. The counts reset on restart or restore.
+
+Use `/self discard` to cancel a trial, `/self off` to cancel and disable changes, and `/self on` to enable them again. Changes are enabled by default. Start with `WILL_SELF_EDIT=0 npm start` to disable them from the first cycle.
 
 By default, persistent state lives in `/models/agents/will/will.sqlite` and manual snapshots live in `/models/agents/will/snapshots/`. Snapshots include identity and behavior documents. Forgetting a memory does not change existing snapshots. Set `WILL_DB` to override the database path and `WILL_CONTEXT_SIZE` to adjust the context window.
 

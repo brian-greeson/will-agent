@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 
 export const defaults = Object.freeze({
-  step:1, decay:0.05, reinforcement:1, association:0.5, impact:1, spontaneous:3, fade:0.5,
+  step:1, decay:0.05, reinforcement:1, association:0.5, spreadCutoff:0.05, impact:1, spontaneous:3, fade:0.5,
   ignore:'a an the and but or if as at about by for from in of on to with i me my you your we our it its this that is are was were be been have has had do did does can would should could what when how where who why please remember recall tell'
 });
 
@@ -71,7 +71,7 @@ export function openMemory(path) {
       }
       if (key==='spontaneous' && (!Number.isInteger(value) || value>10))
         throw Error('Spontaneous recall count must be an integer from 0 to 10.');
-      settings[key]=number(value,key==='fade'?1:1e6);
+      settings[key]=number(value,key==='fade'||key==='spreadCutoff'?1:1e6);
     }
     db.prepare('UPDATE will_internal SET settings=?').run(JSON.stringify(settings));
     return settings;
@@ -151,7 +151,39 @@ export function openMemory(path) {
     return items;
   }
 
-  // Only direct matches activate their neighbors. Surfacing a memory never reinforces it.
+  // Keep the strongest path. A cycle cannot amplify its own signal.
+  function spread(rows,settings) {
+    let frontier=new Map(), peak=0;
+    for (const row of rows) {
+      if (!row.activation) continue;
+      frontier.set(row,row.activation);
+      peak=Math.max(peak,row.activation);
+    }
+    if (!peak) return;
+    const cutoff=settings.spreadCutoff*peak;
+    const graph=new Map(rows.map(row=>[row.id,{row,links:[]}]));
+    for (const {a,b,strength} of db.prepare('SELECT * FROM will_associations').iterate()) {
+      const left=graph.get(a), right=graph.get(b);
+      left.links.push([right.row,strength]);
+      right.links.push([left.row,strength]);
+    }
+    while (frontier.size) {
+      const next=new Map();
+      for (const [row,level] of frontier) {
+        const gain=row.access*settings.association;
+        const outgoing=level*(gain/(1+gain));
+        for (const [neighbor,strength] of graph.get(row.id).links) {
+          const signal=outgoing*strength;
+          if (signal<cutoff || signal<=neighbor.activation || !neighbor.access) continue;
+          neighbor.activation=signal;
+          next.set(neighbor,signal);
+        }
+      }
+      frontier=next;
+    }
+  }
+
+  // Activation lasts for one search. Only explicit reinforcement changes strength.
   function recall(query='',limit=5) {
     if (!Number.isInteger(limit) || limit<0 || limit>20) throw Error('Recall limit must be 0–20.');
     if (!limit) return [];
@@ -160,25 +192,36 @@ export function openMemory(path) {
     const browse=!query.trim();
     if (!browse && !terms.size) return [];
     const rows=db.prepare('SELECT * FROM will_memories').all();
-    const direct=new Map(), linked=new Map();
     for (const row of rows) {
       row.access=access(row,now);
-      if (browse) direct.set(row.id,1);
+      if (browse) row.activation=1;
+      else if (!row.access) row.activation=0;
       else {
         const tokens=words(row.content);
-        direct.set(row.id,tokens.intersection(terms).size/Math.sqrt(tokens.size||1));
+        row.activation=tokens.intersection(terms).size/Math.sqrt(tokens.size||1);
       }
     }
-    if (!browse && settings.association) {
-      for (const {a,b,strength} of db.prepare('SELECT * FROM will_associations').iterate()) {
-        linked.set(a,Math.max(linked.get(a)||0,direct.get(b)*strength));
-        linked.set(b,Math.max(linked.get(b)||0,direct.get(a)*strength));
-      }
-    }
-    const score=({id,access})=>access*(direct.get(id)+settings.association*(linked.get(id)||0));
+    if (!browse && settings.association) spread(rows,settings);
+    const score=row=>row.access*row.activation;
     return rows.filter(row=>browse || score(row)>0).sort((a,b)=>score(b)-score(a) || b.id-a.id)
       .slice(0,limit).map(record);
   }
+  // Time public searches only, never internal reads made during writes or review.
+  const searchTimes={};
+  function timed(kind,search) {
+    return (...args)=>{
+      const start=performance.now();
+      const result=search(...args);
+      const elapsed=performance.now()-start;
+      const stats=searchTimes[kind]??={count:0,meanMs:0};
+      stats.count++;
+      stats.lastMs=elapsed;
+      stats.meanMs+=(elapsed-stats.meanMs)/stats.count;
+      return result;
+    };
+  }
   return {inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
-    get,remember,revise,forget,associate,reinforce,recall,review,close:()=>db.close()};
+    remember,revise,forget,associate,reinforce,close:()=>db.close(),
+    get:timed('byId',get),recall:timed('recall',recall),review:timed('review',review),
+    spontaneous:timed('spontaneous',recall),searchTimes:()=>structuredClone(searchTimes)};
 }
