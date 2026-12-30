@@ -1,3 +1,4 @@
+import {readFileSync} from 'node:fs';
 import {readFile,stat} from 'node:fs/promises';
 import {extname} from 'node:path';
 import {homedir} from 'node:os';
@@ -15,7 +16,16 @@ export const model = {
   id: 'gemma4-12b-abliterated',
   baseUrl,
   contextWindow: contextSize(process.env.WILL_CONTEXT_SIZE),
-  maxTokens: 2048
+  get maxTokens() {
+    const file=process.env.WILL_OUTPUT_LIMIT_FILE;
+    if (file) {
+      try {
+        const limit=Number(readFileSync(file,'utf8'));
+        if (Number.isSafeInteger(limit) && limit>0 && limit<this.contextWindow) return limit;
+      } catch { /* Use the startup default until a setting is available. */ }
+    }
+    return 4096;
+  }
 };
 
 export async function infer(messages,tools,signal) {

@@ -1,5 +1,6 @@
 import {createInterface} from 'node:readline';
 import {stripVTControlCharacters} from 'node:util';
+import {observe} from './observe.js';
 import {think} from './cognition.js';
 import {infer,model,parseInput} from './inference.js';
 import {withServer} from './server.js';
@@ -26,10 +27,12 @@ async function run(signal) {
   term.on('SIGINT',()=>term.close());
   signal.addEventListener('abort',()=>term.close(),{once:true});
   const queue=[];
+  let live;
   let editing=process.env.WILL_SELF_EDIT!=='0';
   let paused=false, controller, running, confirmation, session;
 
   function communicate(message) {
+    if (live) return live.message(stripVTControlCharacters(message));
     if (term.terminal) { process.stdout.clearLine(0); process.stdout.cursorTo(0); }
     console.log('Will >',stripVTControlCharacters(message));
     if (term.terminal) term.prompt(true);
@@ -45,7 +48,7 @@ async function run(signal) {
     controller=new AbortController();
     const stop=AbortSignal.any([signal,controller.signal]);
     running=think({...session,...session.config,infer,signal:stop,
-      contextWindow:model.contextWindow,takeInput:()=>queue.shift()})
+      onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()})
       .catch(error=>{
         if (stop.aborted) return;
         paused=true;
@@ -123,6 +126,7 @@ async function run(signal) {
 
   try {
     session=open();
+    live=observe(process.env.WILL_OBSERVE_SOCKET);
     console.log('Will • '+model.id+' • '+model.contextWindow+' tokens • continuous • /help');
     start();
     term.prompt();
@@ -137,6 +141,7 @@ async function run(signal) {
   } finally {
     term.close();
     await interrupt();
+    live?.close();
     session?.close();
   }
 }

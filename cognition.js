@@ -1,3 +1,4 @@
+import {model} from './inference.js';
 import {executeTool} from './tools.js';
 
 function currentInput(memory,input,trial) {
@@ -22,13 +23,13 @@ function currentInput(memory,input,trial) {
   const detail=JSON.stringify({position,state,memories,experiment})+(input ? '\n'+event : '');
   const media=parts.filter(p=>p.type!=='text');
   const content=media.length ? [...media,{type:'text',text:detail}] : detail;
-  return {event,content,attention:state.attention};
+  return {event,content,attention:state.attention,position};
 }
 
 // Each RAM-only group holds one input, the response, and all its tool results.
 // Evict whole groups so results can never outlive their calls.
-export async function think({memory,self,tools,infer,signal,takeInput,
-  context=[],contextWindow=32768,advance=()=>memory.experience()}) {
+export async function think({memory,self,tools,infer,signal,takeInput,onThought,
+  context=[],contextWindow=model.contextWindow,advance=()=>memory.experience()}) {
   while (!signal.aborted) {
     const {identity,behaviors}=self.active();
     const counts=self.counters();
@@ -39,7 +40,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,
     // Retry a pending message after an interruption. An empty cycle can accept new input.
     const pending=context.at(-1)?.length===1;
     const input=(pending && context.pop()[0]) || takeInput();
-    const {event,content,attention}=currentInput(memory,input,self.inspect().trial);
+    const {event,content,attention,position}=currentInput(memory,input,self.inspect().trial);
     const messages=[system,...context.flat(),{role:'user',content}];
     const group=[input];
     context.push(group);
@@ -63,6 +64,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,
     // Drop attachments and transient recall data once the model has used them.
     group[0]={role:'user',content:event};
     group.push(result.message);
+    if (typeof result.message.content==='string') onThought?.(result.message.content,position);
     for (const call of result.message.tool_calls??[]) {
       group.push(signal.aborted
         ? {role:'tool',tool_call_id:call.id,content:'Interrupted before execution.'}
@@ -70,7 +72,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,
     }
     if (JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention)) counts.attentionChanges++;
     advance();
-    if (context.length>64 || result.usage?.total_tokens>contextWindow-2048)
+    if (context.length>64 || result.usage?.total_tokens>contextWindow-model.maxTokens)
       context.splice(0,Math.floor(context.length/3));
   }
 }

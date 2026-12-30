@@ -86,7 +86,7 @@ export async function withServer(model, runAgent) {
         '-m', 'Gemma-4-12B-it-Abliterated-Q4_K_M.gguf', '--mmproj', 'mmproj-F16.gguf',
         '--no-ui','--log-disable','--cache-ram','0','--no-context-shift',
         '--device', device, '-ngl','99', '-c',String(model.contextWindow), '-np','1',
-        '--host',hostname, '--port',port, '--alias',model.id, '--jinja','--reasoning','off'
+        '--host',hostname, '--port',port, '--alias',model.id, '--jinja','--reasoning','on','--reasoning-format','deepseek'
     ], {cwd:data, env, stdio:['ignore','ignore','ignore',lock]});
     server.once('error', error => controller.abort(error));
     closed = new Promise(resolve => server.once('close', code => {
