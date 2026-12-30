@@ -69,7 +69,7 @@ async function readStream(response,preview,copies) {
         call.function.name+=part.function?.name??'';
         call.function.arguments+=part.function?.arguments??'';
       }
-      preview?.(delta.content,event.timings);
+      preview?.(delta.content,event.timings,delta.reasoning_content);
       if (copies && ++checked%32===0 && !message.tool_calls &&
           repeating(message.content || message.reasoning_content || '',copies)) {
         const t=event.timings;
@@ -126,6 +126,8 @@ export async function infer(messages,tools,signal,preview,{checkpoint=false,copi
     throw error;
   }
   const choice=result.choices?.[0];
+  if (preview && response.headers['content-type']?.includes('application/json'))
+    preview(choice?.message?.content,result.timings,choice?.message?.reasoning_content);
   if (choice?.message?.role!=='assistant') throw Error('Invalid llama.cpp response.');
   return {message:choice.message,finish_reason:choice.finish_reason,usage:result.usage,limit};
 }

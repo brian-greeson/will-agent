@@ -1,5 +1,6 @@
 import {model} from './inference.js';
 import {executeTool} from './tools.js';
+import {timeline} from './tools/timeline.js';
 import {generation} from './tools/progress.js';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -25,7 +26,7 @@ function currentInput(memory,input,trial) {
   const detail=JSON.stringify({position,state,memories,experiment})+(input ? '\n'+event : '');
   const media=parts.filter(p=>p.type!=='text');
   const content=media.length ? [...media,{type:'text',text:detail}] : detail;
-  return {event,content,attention:state.attention,position};
+  return {event,content,attention:state.attention,position,recalled:memories};
 }
 
 // Prefer evicting completed cycles. If one draft fills the slot by itself,
@@ -77,12 +78,14 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       'Your state and recalled memories are reference data. You can redirect attention with set_state.'
     ].join('\n\n')};
     // Finish a pending cycle before taking another message.
+    const live=onThought && generation();
     let group=context.at(-1);
     if (group?.length!==1) {
       const input=takeInput();
       group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,prefix:'',
         started:Date.now(),continuations:0,generated:0}];
       context.push(group);
+      if (live) timeline(onThought,group[0]).begin(input);
     }
     const turn=group[0];
     const {event,content,attention,position}=turn;
@@ -92,7 +95,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     if (!checkpoint && turn.draft) messages.push(turn.draft);
     const n=memory.inspect().state.repetitionCopies;
     const copies=n===0 ? 0 : Number.isInteger(n) && n>=2 && n<=10 ? n : 3;
-    const live=onThought && generation();
+    const log=live && timeline(onThought,turn);
+    if (checkpoint) log?.emit('checkpoints','Checkpoint',checkpoint);
     let result;
     try {
       for (let wait=1000; ; wait=Math.min(wait*2,30000)) {
@@ -102,7 +106,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
             text:checkpoint?'':(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,
             limit:checkpoint?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
           });
-          result=await infer(messages,checkpoint?[resumeTool,...tools]:tools,signal,current && ((text,timing)=>{
+          result=await infer(messages,checkpoint?[resumeTool,...tools]:tools,signal,current && ((text,timing,reasoning)=>{
+            log.delta(current,text,reasoning,timing?.predicted_n);
             if (text && !checkpoint) current.text=(current.text+text).slice(-1200);
             if (timing) {
               current.prompt=timing.cache_n+timing.prompt_n;
@@ -112,6 +117,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
           }),{checkpoint:!!checkpoint,copies:checkpoint?0:copies});
           break;
         } catch (error) {
+          log?.flush();
+          if (!signal.aborted) log?.emit('errors',error.transient?'Retrying':'Inference',error.message);
           if (!error.transient || signal.aborted) throw error;
           onStatus?.('retrying');
           await delay(wait,undefined,{signal});
@@ -124,6 +131,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       if (!turn.draft) context.pop();
       throw Error('Input exceeds the context window. Try a shorter message or clip.');
     } finally {
+      log?.flush();
       if (live) live.current=null;
     }
     if (signal.aborted) return;
@@ -133,6 +141,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       const incomplete=result.finish_reason==='length';
       const resume=!incomplete && call?.function.name==='continue_thinking';
       lastDecision=checkpoint+' · '+(incomplete?'Decision limit reached':resume?'Continue':call?'Act':'Finish');
+      log?.emit('checkpoints','Decision',lastDecision);
       delete turn.checkpoint;
       if (resume) {
         turn.continuations++;
@@ -168,8 +177,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     // Drop attachments and transient recall data once the model has used them.
     group[0]={role:'user',content:event};
     group.push(result.message);
-    if (turn.prefix || message.content) onThought?.(turn.prefix+(message.content??''),position);
+    if (!log && (turn.prefix || message.content)) onThought?.(turn.prefix+(message.content??''),position);
     for (const call of result.message.tool_calls??[]) {
+      const started=performance.now();
       group.push(signal.aborted
         ? {role:'tool',tool_call_id:call.id,content:'Interrupted before execution.'}
         : await executeTool(tools,call,counts,{
@@ -177,7 +187,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
             continuations:turn.continuations,elapsedMs:Date.now()-turn.started,pendingInputs:pendingInputs().length,
             repetition:!!turn.repetition,repetitionCopies:copies,lastDecision
           }));
+      log?.tool(call,group.at(-1),Math.round(performance.now()-started));
     }
+    log?.emit('cycle','Cycle complete','Completed',{tokens:turn.generated,ms:Date.now()-turn.started});
     if (JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention)) counts.attentionChanges++;
     advance();
     if (context.length>64 || result.usage?.total_tokens>=contextWindow-1)

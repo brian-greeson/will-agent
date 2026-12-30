@@ -158,7 +158,7 @@ Will currently supports:
 - Local GPU-accelerated inference
 - Continuous cognition and deliberate communication through the local terminal
 - Image and audio input
-- Temporary working context in RAM, with no conversation archive
+- Temporary working context in RAM, separate from Observe history
 - SQLite storage for selected memories, their associations and internal state
 - Read-only exploration of project files and runtime settings
 - Web search with `search_web(query)` and public page text with `read_url(url)`
@@ -226,4 +226,6 @@ Provide Will with the capacity to observe, remember, reflect, experiment, learn 
 
 ### Live generation
 
-Observe's Overview and Live thoughts panels read an in-memory preview over a private user runtime socket. It contains the latest 1,200 characters of ordinary output, cycle timing, continuation count and token usage. Reasoning and tool arguments remain outside the preview. Drafts are never added to thought history. Only completed unspoken text is eligible for the configured recording policy.
+Observe reads live progress and a bounded preview over a private runtime socket. The Thoughts timeline groups generated reasoning, ordinary text, tool arguments and results, memory events, attention, identity changes, messages, checkpoints and failures by cognitive cycle. It records what the model emitted, including partial generations. It cannot recover past unrecorded activity.
+
+Timeline events are separate from Will's memory and are never added to inference prompts by the observer. When enabled, the relay sends them to Observe's authenticated PostgreSQL history. There is no automatic expiry. Chat deletion does not remove other timeline entries.
