@@ -31,11 +31,48 @@ export const model = {
   }
 };
 
-export async function infer(messages,tools,signal) {
+// Assemble the same assistant message as a non-streaming request. Only ordinary
+// text and numeric timings reach the preview, never reasoning or tool arguments.
+async function readStream(response,preview) {
+  const message={role:'assistant'};
+  let pending='',finish_reason,usage;
+  for await (const chunk of response) {
+    const lines=(pending+chunk).split('\n');
+    pending=lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const data=line.slice(5).trim();
+      if (data==='[DONE]') {
+        if (!finish_reason) throw Error('Missing completion.');
+        return {choices:[{message,finish_reason}],usage};
+      }
+      const event=JSON.parse(data);
+      if (event.error) throw Error('Interrupted generation.');
+      usage=event.usage??usage;
+      const choice=event.choices?.[0], delta=choice?.delta??{};
+      finish_reason=choice?.finish_reason??finish_reason;
+      for (const key of ['content','reasoning_content']) {
+        if (delta[key]) message[key]=(message[key]??'')+delta[key];
+      }
+      for (const part of delta.tool_calls??[]) {
+        message.tool_calls??=[];
+        const call=message.tool_calls[part.index]??={type:'function',function:{name:'',arguments:''}};
+        if (part.id) call.id=part.id;
+        call.function.name+=part.function?.name??'';
+        call.function.arguments+=part.function?.arguments??'';
+      }
+      preview(delta.content,event.timings);
+    }
+  }
+  throw Error('Incomplete generation stream.');
+}
+
+export async function infer(messages,tools,signal,preview) {
   const limit=model.maxTokens;
   const last=messages.at(-1);
   const body=JSON.stringify({
-    model:model.id,messages,max_tokens:limit,stream:false,
+    model:model.id,messages,max_tokens:limit,stream:!!preview,
+    ...(preview && {stream_options:{include_usage:true},timings_per_token:true}),
     ...(last?.role==='assistant' && {
       add_generation_prompt:false,continue_final_message:last.content?'content':'reasoning_content'
     }),
@@ -51,10 +88,14 @@ export async function infer(messages,tools,signal) {
         headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)}
       },resolve).on('error',reject).end(body);
     });
-    let json='';
     response.setEncoding('utf8');
-    for await (const chunk of response) json+=chunk;
-    result=JSON.parse(json);
+    if (response.statusCode===200 && preview && response.headers['content-type']?.includes('text/event-stream'))
+      result=await readStream(response,preview);
+    else {
+      let json='';
+      for await (const chunk of response) json+=chunk;
+      result=JSON.parse(json);
+    }
   } catch (error) {
     if (signal?.aborted) throw error;
     if (!(error instanceof SyntaxError) || [408,429].includes(response?.statusCode) || response?.statusCode>=500)

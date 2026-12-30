@@ -1,5 +1,6 @@
 import {model} from './inference.js';
 import {executeTool} from './tools.js';
+import {generation} from './tools/progress.js';
 import {setTimeout as delay} from 'node:timers/promises';
 
 function currentInput(memory,input,trial) {
@@ -65,18 +66,30 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     let group=context.at(-1);
     if (group?.length!==1) {
       const input=takeInput();
-      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,stalls:0,prefix:''}];
+      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,stalls:0,prefix:'',
+        started:Date.now(),continuations:0,generated:0}];
       context.push(group);
     }
     const turn=group[0];
     const {event,content,attention,position}=turn;
     const messages=[system,...context.slice(0,-1).flat(),{role:'user',content}];
     if (turn.draft) messages.push(turn.draft);
+    const live=onThought && generation();
     let result;
     try {
       for (let wait=1000; ; wait=Math.min(wait*2,30000)) {
         try {
-          result=await infer(messages,tools,signal);
+          const current=live && (live.current={
+            started:turn.started,continuations:turn.continuations,previous:turn.generated,
+            text:(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,limit:model.maxTokens
+          });
+          result=await infer(messages,tools,signal,current && ((text,timing)=>{
+            if (text) current.text=(current.text+text).slice(-1200);
+            if (timing) {
+              current.prompt=timing.cache_n+timing.prompt_n;
+              current.generated=timing.predicted_n;
+            }
+          }));
           break;
         } catch (error) {
           if (!error.transient || signal.aborted) throw error;
@@ -90,6 +103,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
       if (makeRoom(context,turn)) continue;
       if (!turn.draft) context.pop();
       throw Error('Input exceeds the context window. Try a shorter message or clip.');
+    } finally {
+      if (live) live.current=null;
     }
     if (signal.aborted) return;
     const message=result.message;
@@ -103,6 +118,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     if (result.finish_reason==='length') {
       // llama.cpp can prefill text or reasoning, never partial tool calls.
       if (progressed) {
+        turn.continuations++;
+        turn.generated+=result.usage?.completion_tokens??0;
         turn.draft={role:'assistant',content:message.content??'',reasoning_content:message.reasoning_content??''};
         turn.stalls=0;
       }

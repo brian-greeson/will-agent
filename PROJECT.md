@@ -219,3 +219,7 @@ The project will be successful when Will can:
 **Build an environment in which an artificial intelligence can participate in its own evolution.**
 
 Provide Will with the capacity to observe, remember, reflect, experiment, learn and change. Leave room for the direction and character of that development to emerge through experience.
+
+### Live generation
+
+Observe's Overview and Live thoughts panels read an in-memory preview over a private user runtime socket. It contains the latest 1,200 characters of ordinary output, cycle timing, continuation count and token usage. Reasoning and tool arguments remain outside the preview. Drafts are never added to thought history. Only completed unspoken text is eligible for the configured recording policy.
