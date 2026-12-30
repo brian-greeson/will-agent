@@ -4,7 +4,8 @@ import {createInterface} from 'node:readline';
 // A single local subscriber may disconnect without blocking cognition.
 export function observe(socket) {
   if (!socket) return;
-  let client, opening=[], state, pending, sequence=0;
+  let client, opening=[], state, pending, sequence=0, reload='idle';
+  function publishStatus() { publish({kind:'status',state,hotReload:true,reload}); }
   const server=createServer(connection=>{
     client?.destroy();
     client=connection;
@@ -16,7 +17,7 @@ export function observe(socket) {
     createInterface({input:connection}).on('error',()=>connection.destroy()).on('line',line=>{
       if (pending?.peer===connection && line==='ack '+pending.id) pending.finish('accepted');
     });
-    if (state) publish({kind:'status',state});
+    if (state) publishStatus();
     if (opening) {
       for (const line of opening) connection.write(line);
       opening=null;
@@ -54,7 +55,8 @@ export function observe(socket) {
   }
   return {
     message,
-    status(next){state=next;publish({kind:'status',state})},
+    status(next){state=next;publishStatus()},
+    reload(next){reload=next;publishStatus()},
     thought(text,position){if (text?.trim()) publish({kind:'thought',text:text.slice(0,65536),position})},
     close(){client?.destroy();server.close()}
   };

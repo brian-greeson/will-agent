@@ -52,7 +52,7 @@ function makeRoom(context,turn) {
 
 // Each RAM-only group holds one input, the response, and all its tool results.
 // Evict whole groups so results can never outlive their calls.
-export async function think({memory,self,tools,infer,signal,takeInput,onThought,onStatus,
+export async function think({memory,self,tools,infer,signal,takeInput,onThought,onStatus,shouldReload,
   context=[],contextWindow=model.contextWindow,advance=()=>memory.experience()}) {
   while (!signal.aborted) {
     const {identity,behaviors}=self.active();
@@ -129,5 +129,6 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     advance();
     if (context.length>64 || result.usage?.total_tokens>=contextWindow-1)
       context.splice(0,Math.floor(context.length/3));
+    if (shouldReload?.()) return;
   }
 }

@@ -7,8 +7,10 @@ import {withServer} from './server.js';
 import {createStore} from './storage.js';
 import {createTools} from './tools.js';
 import {createSelf} from './self.js';
+import {loadRevision} from './reload.js';
 
 const help=`/pause  /resume  /status  /exit
+/reload          Reload cognition, inference and tools between cycles
 /state           Inspect internal state and memory settings
 /self            Inspect the active experiment and activity counters
 /self on|off     Allow or block changes for this session (off discards the trial)
@@ -27,6 +29,7 @@ async function run(signal) {
   term.on('SIGINT',()=>term.close());
   signal.addEventListener('abort',()=>term.close(),{once:true});
   const queue=[];
+  let code={think,infer,parseInput,model,createTools}, reload=false;
   let live;
   let editing=process.env.WILL_SELF_EDIT!=='0';
   let state='thinking', failedLimit, controller, running, confirmation, session;
@@ -48,15 +51,37 @@ async function run(signal) {
     const config=store.readConfig();
     const memory=store.open();
     const self=createSelf(import.meta.dirname,config,editing);
-    return {config,memory,self,context:[],...createTools(memory,communicate,self),close:memory.close};
+    return {config,memory,self,context:[],...code.createTools(memory,communicate,self),close:memory.close};
+  }
+  async function cycles(stop) {
+    while (!stop.aborted) {
+      // A paused or failed generation still owns its draft until it finishes.
+      if (reload && session.context.at(-1)?.length!==1) {
+        try {
+          const next=await loadRevision(model);
+          const {tools,advance}=next.createTools(session.memory,communicate,session.self);
+          if (!Array.isArray(tools) || !tools.length || tools.some(t=>typeof t.execute!=='function') ||
+              typeof advance!=='function') throw Error('Invalid tool set.');
+          Object.assign(session,{tools,advance});
+          code=next;
+          live?.reload('applied');
+          console.error('Reloaded cognition, inference and tools.');
+        } catch(error) {
+          live?.reload('failed');
+          console.error('Reload rejected:',error.message);
+        }
+        reload=false;
+      }
+      await code.think({...session,infer:code.infer,signal:stop,shouldReload:()=>reload,
+        onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()});
+    }
   }
   function start() {
     if (state==='paused' || state==='failed' || controller || signal.aborted || !session) return;
     status('thinking');
     controller=new AbortController();
     const stop=AbortSignal.any([signal,controller.signal]);
-    running=think({...session,...session.config,infer,signal:stop,
-      onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()})
+    running=cycles(stop)
       .catch(error=>{
         if (stop.aborted) return;
         failedLimit=error.limit;
@@ -99,6 +124,10 @@ async function run(signal) {
     const [cmd,name,...extra]=line.split(/\s+/);
     switch(cmd) {
       case '/help': return console.log(help);
+      case '/reload':
+        reload=true;
+        live?.reload('pending');
+        return console.log('Reload queued for the next cycle.');
       case '/pause': status('paused'); await interrupt(); return console.log('Paused.');
       case '/resume': if (!controller) status('thinking'); return console.log(state);
       case '/status': return console.log(state,'•',queue.length,'queued •',session.context.length,'cycles in RAM');
@@ -128,12 +157,12 @@ async function run(signal) {
       default:
         if (line.startsWith('/') && !/^\/(image|audio)\b/.test(line)) throw Error('Unknown command. Type /help.');
         if (queue.length>=16) throw Error('Input queue full. Try again after Will catches up.');
-        queue.push({role:'user',content:await parseInput(line)});
+        queue.push({role:'user',content:await code.parseInput(line)});
     }
   }
 
   const recovery=setInterval(()=>{
-    if (state==='failed' && failedLimit && failedLimit!==model.maxTokens) {
+    if (state==='failed' && failedLimit && failedLimit!==code.model.maxTokens) {
       status('thinking');
       start();
     }

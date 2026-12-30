@@ -182,6 +182,14 @@ For remote startup, install `will.service` in the systemd user directory and `wi
 
 For a standalone session with the service stopped, run `npm start`. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
 
+### Reloading code
+
+After finishing edits, choose **Runtime → Session → Reload code** in Observe or use `/reload` in the local terminal. Will finishes the current cycle, including any continuations and tools, before loading `cognition.js`, `inference.js`, `tools.js` and the modules under `tools/`. Working context, queued messages and identity trials stay in RAM. A paused session must resume before applying a pending update.
+
+**Sleep** on the live overview restarts the service after confirmation. Will automatically resumes cognition with saved memories and adopted documents. Restarting clears temporary context, queued input and unadopted trials.
+
+If loading or validation fails, the previous code stays active. Check the terminal or service journal for details. Runtime behavior of successfully loaded code is not tested automatically. Changes to the service, model, storage or other modules require a restart.
+
 ### Identity and behavior
 
 Will can try one complete replacement of `personality/identity.md` or `behaviors/core.md` at a time, including changing his core desire. The trial applies to the next cycle and stays in RAM. After experiencing the change, Will can adopt it without approval or discard it. Adoption replaces the file without a backup. Snapshots include only the adopted documents. Discarding a trial does not undo memories or other actions taken during it.
