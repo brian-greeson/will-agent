@@ -66,7 +66,10 @@ test('repetition retries with the original message, no draft and a fresh recall 
     takeInput(){ inputs++; return {content:'explore'}; },advance:()=>controller.abort(),
     async infer(messages) {
       if (++calls===1) return {finish_reason:'repetition',message:{role:'assistant',reasoning_content:'old draft'}};
-      if (calls===2) return {message:{role:'assistant',tool_calls:[{function:{name:'continue_thinking'}}]}};
+      if (calls===2) {
+        assert.match(messages.at(-1).content,/going in circles.*act on your choice now.*set this aside/);
+        return {message:{role:'assistant',tool_calls:[{function:{name:'continue_thinking'}}]}};
+      }
       assert.doesNotMatch(JSON.stringify(messages),/old draft/);
       assert.deepEqual(messages.at(-1),{role:'user',content:'explore'});
       const observation=JSON.parse(messages.at(-2).content);
@@ -130,7 +133,7 @@ for (const decision of ['continue_thinking','reinforce']) {
         if (!checkpoint) return {finish_reason:'repetition',message:{
           role:'assistant',reasoning_content:'looping draft',tool_calls:[call('reinforce')]}};
         assert.ok(messages.every(m=>m.role==='system'));
-        assert.match(messages.at(-1).content,/repeated the same thought/);
+        assert.match(messages.at(-1).content,/going in circles/);
         assert.equal(available.some(tool=>tool.name==='continue_thinking'),requests===2);
         return {message:{role:'assistant',tool_calls:[call(requests===2?'continue_thinking':decision)]}};
       }});

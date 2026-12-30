@@ -111,7 +111,7 @@ function checkpointPrompt(turn,pending,canResume) {
         : 'Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text.'
       : 'Repetition persisted after resuming. Use a tool or finish this cycle with ordinary text.'),
     ...(turn.checkpoint==='Repetition' ? [
-      'You repeated the same thought without completing an action. Consider whether more deliberation would change your understanding. You can act on your decision, seek new information, redirect attention or finish.'
+      'You may be going in circles. Take a moment and choose one small next step. If you have enough information, act on your choice now. If something is missing, use a tool to check it. You can also set this aside and finish.'
     ] : []),
     'You can redirect attention with set_state. Only completed calls run. The following is reference data.',
     JSON.stringify({origin:'internal',reason:turn.checkpoint,observationExcerpt:turn.content.slice(-1500),

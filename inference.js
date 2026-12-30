@@ -66,6 +66,31 @@ export function revising(text,copies) {
   return true;
 }
 
+// A decision can recur even when the surrounding wording keeps changing.
+// Require both self-corrections and repeated targets in a short stretch of
+// reasoning. Keep distinct URLs separate, even when they share a domain.
+export function circling(text,copies) {
+  if (!copies) return false;
+  const recent=text.slice(-copies*1200).replace(/’/g,"'")
+    .split(/(?<=[.!?])\s+|\n+/).filter(Boolean).slice(-copies*3);
+  let corrections=0, decisions=0, repeats=0;
+  const targets=new Set();
+  for (const sentence of recent) {
+    if (/^\s*(?:wait|actually|on second thought|then again|no|maybe instead)\b/i.test(sentence)) corrections++;
+    const choice=sentence.match(/\b(?:i'll|i will|i'm going to|let's|i should)\s+(?:just\s+)?(?:go with|choose|pick|select|use|read|try|open|call|start with|stick with)\s+(.+)/i);
+    if (!choice) continue;
+    const url=choice[1].match(/https?:\/\/[^\s`<>()\[\]]+/i);
+    const target=url?.[0].replace(/[.!?,;]+$/, '') ?? choice[1].toLowerCase().replace(/^(?:the|a|an)\s+/,'')
+      .split(/[,;.!?]|\s+(?:because|since|as|instead|first|for|to)\b/)[0]
+      .replace(/[`"']/g,'').trim();
+    if (!target) continue;
+    decisions++;
+    if (targets.has(target)) repeats++;
+    targets.add(target);
+  }
+  return corrections>=copies && decisions>=copies+2 && repeats>=copies;
+}
+
 // llama.cpp requires the content field even when only reasoning was streamed.
 // Normalize older working history as well as newly generated messages.
 export function normalizeMessage(message) {
@@ -122,7 +147,8 @@ async function readStream(response,preview,copies,limit) {
       preview?.(delta.content,event.timings,delta.reasoning_content);
       if (copies && ++checked%32===0 && !message.tool_calls &&
           (repeating(message.content || message.reasoning_content || '',copies) ||
-           (!message.content && revising(message.reasoning_content??'',copies)))) {
+           (!message.content && (circling(message.reasoning_content??'',copies) ||
+                                 revising(message.reasoning_content??'',copies))))) {
         const t=event.timings;
         const usage=t && {completion_tokens:t.predicted_n,total_tokens:t.prompt_n+t.cache_n+t.predicted_n};
         return {choices:[{message,finish_reason:'repetition'}],usage};
