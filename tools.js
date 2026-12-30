@@ -46,10 +46,14 @@ export async function executeTool(tools,call,counts={tools:{},failures:0}) {
 export function createTools(memory,communicate,self) {
   let thisTurn;
   const tools=[
-    tool('communicate','Deliberately send a message to Brian in the local terminal.',
-      {message:{type:'string',minLength:1}},['message'],({message})=>{
-        communicate(message);
-        return 'Sent.';
+    tool('communicate','Deliberately send a message to Brian. Relay acceptance does not confirm receipt.',
+      {message:{type:'string',minLength:1}},['message'],async({message})=>{
+        if (!message.trim() || message.length>65536) throw Error('Use 1 to 65536 characters.');
+        const result=await communicate(message);
+        if (result==='accepted') return 'Accepted by the local relay. Receipt by Brian is unconfirmed.';
+        if (result==='terminal') return 'Written to the local terminal.';
+        if (result===false || result==='unavailable') throw Error('Communication unavailable. Message was not sent.');
+        throw Error('Delivery unknown. Retrying could duplicate the message.');
       }),
     tool('remember','Save an experience. Name the person involved (e.g. Brian or Will) so ownership is clear. Rate impact from 0 to 1, including emotional significance.',
       {content:text,impact,source:text},['content'],

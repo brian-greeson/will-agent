@@ -29,24 +29,37 @@ export const model = {
 };
 
 export async function infer(messages,tools,signal) {
-  const response=await fetch(baseUrl+'/chat/completions',{
-    method:'POST',signal,redirect:'error',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({
-      model:model.id,messages,max_tokens:model.maxTokens,stream:false,
-      tools:tools.map(({name,description,parameters})=>({type:'function',function:{name,description,parameters}}))
-    })
+  const limit=model.maxTokens;
+  const body=JSON.stringify({
+    model:model.id,messages,max_tokens:limit,stream:false,
+    tools:tools.map(({name,description,parameters})=>({type:'function',function:{name,description,parameters}}))
   });
-  const result=await response.json();
+  let response,result;
+  try {
+    // Allow longer requests when the operator increases the generation budget.
+    const timeout=AbortSignal.timeout(Math.max(600_000,limit*150));
+    response=await fetch(baseUrl+'/chat/completions',{
+      method:'POST',signal:signal?AbortSignal.any([signal,timeout]):timeout,redirect:'error',
+      headers:{'Content-Type':'application/json'},body
+    });
+    result=await response.json();
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error.name==='TimeoutError' || error instanceof TypeError ||
+        response?.status===429 || response?.status>=500)
+      throw Object.assign(Error('Inference unavailable.',{cause:error}),{transient:true});
+    throw error;
+  }
   if (!response.ok) {
     const error=Error('llama.cpp request failed (HTTP '+response.status+').');
     if (result.error?.type==='exceed_context_size_error' || /exceed.*context|context.*exceed/i.test(result.error?.message))
       error.code='context_overflow';
+    else error.transient=[408,429,500,502,503,504].includes(response.status);
     throw error;
   }
   const choice=result.choices?.[0];
   if (choice?.message?.role!=='assistant') throw Error('Invalid llama.cpp response.');
-  return {message:choice.message,finish_reason:choice.finish_reason,usage:result.usage};
+  return {message:choice.message,finish_reason:choice.finish_reason,usage:result.usage,limit};
 }
 
 export async function parseInput(line){

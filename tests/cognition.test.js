@@ -11,7 +11,7 @@ test('Will continues without input, speaks deliberately and chooses experiential
   const sent=[];
   const controller=new AbortController();
   const self=createSelf(import.meta.dirname,{identity:'Will',behaviors:''});
-  const {tools,advance}=createTools(memory,message=>sent.push(message),self);
+  const {tools,advance}=createTools(memory,message=>{sent.push(message);return 'terminal'},self);
   const call=(name,args)=>({id:name,function:{name,arguments:JSON.stringify(args)}});
   let cycles=0;
   await think({memory,tools,self,signal:controller.signal,

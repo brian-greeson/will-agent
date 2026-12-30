@@ -1,34 +1,61 @@
 import {createServer} from 'node:net';
+import {createInterface} from 'node:readline';
 
 // A single local subscriber may disconnect without blocking cognition.
 export function observe(socket) {
   if (!socket) return;
-  let client, opening=[];
+  let client, opening=[], state, pending, sequence=0;
   const server=createServer(connection=>{
     client?.destroy();
     client=connection;
+    connection.on('error',()=>connection.destroy());
+    connection.on('close',()=>{
+      if (client===connection) client=undefined;
+      if (pending?.peer===connection) pending.finish('unknown');
+    });
+    createInterface({input:connection}).on('error',()=>connection.destroy()).on('line',line=>{
+      if (pending?.peer===connection && line==='ack '+pending.id) pending.finish('accepted');
+    });
+    if (state) publish({kind:'status',state});
     if (opening) {
       for (const line of opening) connection.write(line);
       opening=null;
     }
-    connection.on('error',()=>connection.destroy());
-    connection.on('close',()=>{if (client===connection) client=undefined});
   });
   server.on('error',error=>console.error('Observe connection unavailable:',error.code));
   server.listen(socket);
-  function publish(kind,text,position) {
-    if (!text?.trim()) return;
-    const line=JSON.stringify({kind,text:text.slice(0,65536),position,at:Date.now()})+'\n';
-    if (!client) {
-      if (opening && opening.length<4) opening.push(line);
-      return;
+  function publish(event) {
+    const line=JSON.stringify({...event,at:Date.now()})+'\n';
+    if (!client?.writable) {
+      if (event.kind==='thought' && opening && opening.length<4) opening.push(line);
+      return false;
     }
-    if (client.writableLength>262144) return client.destroy();
+    if (client.writableLength>262144) {
+      client.destroy();
+      return false;
+    }
     client.write(line);
+    return true;
+  }
+  // Tool calls run serially. Never replay a message with an uncertain outcome.
+  async function message(text) {
+    if (!text?.trim() || text.length>65536 || pending) return 'unavailable';
+    const id=++sequence;
+    if (!publish({kind:'message',id,text})) return 'unavailable';
+    return new Promise(resolve=>{
+      const timer=setTimeout(()=>finish('unknown'),2000);
+      function finish(result) {
+        clearTimeout(timer);
+        pending=undefined;
+        resolve(result);
+      }
+      pending={peer:client,id,finish};
+    });
   }
   return {
-    message:text=>publish('message',text),
-    thought:(text,position)=>publish('thought',text,position),
+    message,
+    status(next){state=next;publish({kind:'status',state})},
+    thought(text,position){if (text?.trim()) publish({kind:'thought',text:text.slice(0,65536),position})},
     close(){client?.destroy();server.close()}
   };
 }

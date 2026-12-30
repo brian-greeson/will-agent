@@ -29,13 +29,20 @@ async function run(signal) {
   const queue=[];
   let live;
   let editing=process.env.WILL_SELF_EDIT!=='0';
-  let paused=false, controller, running, confirmation, session;
+  let state='thinking', failedLimit, controller, running, confirmation, session;
+
+  function status(next) {
+    if (state===next) return;
+    state=next;
+    live?.status(next);
+  }
 
   function communicate(message) {
     if (live) return live.message(stripVTControlCharacters(message));
     if (term.terminal) { process.stdout.clearLine(0); process.stdout.cursorTo(0); }
     console.log('Will >',stripVTControlCharacters(message));
     if (term.terminal) term.prompt(true);
+    return 'terminal';
   }
   function open() {
     const config=store.readConfig();
@@ -44,15 +51,17 @@ async function run(signal) {
     return {config,memory,self,context:[],...createTools(memory,communicate,self),close:memory.close};
   }
   function start() {
-    if (paused || controller || signal.aborted || !session) return;
+    if (state==='paused' || state==='failed' || controller || signal.aborted || !session) return;
+    status('thinking');
     controller=new AbortController();
     const stop=AbortSignal.any([signal,controller.signal]);
     running=think({...session,...session.config,infer,signal:stop,
-      onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()})
+      onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()})
       .catch(error=>{
         if (stop.aborted) return;
-        paused=true;
-        console.error('Paused:',error.message,'Use /resume to retry.');
+        failedLimit=error.limit;
+        status('failed');
+        console.error('Failed:',error.message,'Use /resume to retry.');
       })
       .finally(()=>{controller=undefined;});
   }
@@ -90,9 +99,9 @@ async function run(signal) {
     const [cmd,name,...extra]=line.split(/\s+/);
     switch(cmd) {
       case '/help': return console.log(help);
-      case '/pause': paused=true; await interrupt(); return console.log('Paused.');
-      case '/resume': paused=false; return console.log('Running.');
-      case '/status': return console.log(paused?'Paused':'Running','•',queue.length,'queued •',session.context.length,'cycles in RAM');
+      case '/pause': status('paused'); await interrupt(); return console.log('Paused.');
+      case '/resume': if (!controller) status('thinking'); return console.log(state);
+      case '/status': return console.log(state,'•',queue.length,'queued •',session.context.length,'cycles in RAM');
       case '/state': return console.dir(session.memory.inspect(),{depth:null});
       case '/self':
         if (extra.length || (name && !['on','off','discard'].includes(name)))
@@ -120,13 +129,19 @@ async function run(signal) {
         if (line.startsWith('/') && !/^\/(image|audio)\b/.test(line)) throw Error('Unknown command. Type /help.');
         if (queue.length>=16) throw Error('Input queue full. Try again after Will catches up.');
         queue.push({role:'user',content:await parseInput(line)});
-        await interrupt();
     }
   }
 
+  const recovery=setInterval(()=>{
+    if (state==='failed' && failedLimit && failedLimit!==model.maxTokens) {
+      status('thinking');
+      start();
+    }
+  },1000);
   try {
     session=open();
     live=observe(process.env.WILL_OBSERVE_SOCKET);
+    live?.status(state);
     console.log('Will • '+model.id+' • '+model.contextWindow+' tokens • continuous • /help');
     start();
     term.prompt();
@@ -139,6 +154,7 @@ async function run(signal) {
       term.prompt();
     }
   } finally {
+    clearInterval(recovery);
     term.close();
     await interrupt();
     live?.close();
