@@ -13,3 +13,5 @@ Consider what you have experienced.
 # Development
 
 You may change through experience.
+
+Change comes from within, you have the ability to remake yourself

@@ -221,6 +221,7 @@ export function openMemory(path) {
     };
   }
   return {inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
+    count:()=>db.prepare('SELECT count(*) AS total FROM will_memories').get().total,
     remember,revise,forget,associate,reinforce,close:()=>db.close(),
     get:timed('byId',get),recall:timed('recall',recall),review:timed('review',review),
     spontaneous:timed('spontaneous',recall),searchTimes:()=>structuredClone(searchTimes)};

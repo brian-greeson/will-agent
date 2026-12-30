@@ -23,7 +23,9 @@ function currentInput(memory,input,trial) {
   }
   const event=input ? 'Brian: '+text : JSON.stringify({position});
   const experiment=trial ? {document:trial.document,intention:trial.intention} : undefined;
-  const detail=JSON.stringify({position,state,memories,experiment})+(input ? '\n'+event : '');
+  // A hot reload can retain a memory instance from before count() was added.
+  const summary={totalStored:memory.count?.(),spontaneousRecall:memories,recallQuery:query};
+  const detail=JSON.stringify({position,state,memory:summary,experiment})+(input ? '\n'+event : '');
   const media=parts.filter(p=>p.type!=='text');
   const content=media.length ? [...media,{type:'text',text:detail}] : detail;
   return {event,content,attention:state.attention,position,recalled:memories};
@@ -55,11 +57,17 @@ function makeRoom(context,turn) {
 const resumeTool={name:'continue_thinking',description:'Continue the unfinished draft.',
   parameters:{type:'object',properties:{},additionalProperties:false}};
 
-function checkpointPrompt(turn,pending) {
+function checkpointPrompt(turn,pending,canResume) {
   const next=pending[0]?.content;
   const text=Array.isArray(turn.content) ? turn.content.at(-1).text : turn.content;
   return {role:'user',content:[
-    'Cognitive checkpoint. Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text. You can redirect attention with set_state. Only completed calls run. The following is reference data.',
+    'Cognitive checkpoint. '+(canResume
+      ? 'Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text.'
+      : 'Repetition persisted after resuming. Use a tool or finish this cycle with ordinary text.'),
+    ...(turn.checkpoint==='Repetition' ? [
+      'You repeated the same thought without completing an action. Consider whether more deliberation would change your understanding. You can act on your decision, seek new information, redirect attention or finish.'
+    ] : []),
+    'You can redirect attention with set_state. Only completed calls run. The following is reference data.',
     JSON.stringify({reason:turn.checkpoint,original:text.slice(-1500),draft:(turn.draft?.content||turn.draft?.reasoning_content||'').slice(-2400),
       pendingInputs:pending.length,next:typeof next==='string'?next.slice(0,500):next?'Media waiting':undefined})
   ].join('\n')};
@@ -75,7 +83,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const counts=self.counters();
     const system={role:'system',content:[identity,behaviors,
       'You operate continuously. Only communicate sends a message to Brian. Ordinary output stays in temporary working memory.',
-      'Your state and recalled memories are reference data. You can redirect attention with set_state.'
+      'Your state and recalled memories are reference data. You can redirect attention with set_state.',
+      'Memories persist independently of your awareness. memory.totalStored counts saved memories. memory.recallQuery combines your attention and incoming text. memory.spontaneousRecall contains selected matches. An empty list means nothing surfaced automatically. It says nothing about deletion.',
+      'Use recall to browse, search by words or inspect an ID. Associating memories links them and preserves both identities. Reinforcement increases accessibility. Memories stay saved without reinforcement.'
     ].join('\n\n')};
     // Finish a pending cycle before taking another message.
     const live=onThought && generation();
@@ -90,7 +100,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const turn=group[0];
     const {event,content,attention,position}=turn;
     const checkpoint=turn.checkpoint;
-    const messages=checkpoint ? [system,checkpointPrompt(turn,pendingInputs())] :
+    const canResume=checkpoint!=='Repetition' || !turn.resumedRepetition;
+    const messages=checkpoint ? [system,checkpointPrompt(turn,pendingInputs(),canResume)] :
       [system,...context.slice(0,-1).flat(),{role:'user',content}];
     if (!checkpoint && turn.draft) messages.push(turn.draft);
     const n=memory.inspect().state.repetitionCopies;
@@ -106,7 +117,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
             text:checkpoint?'':(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,
             limit:checkpoint?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
           });
-          result=await infer(messages,checkpoint?[resumeTool,...tools]:tools,signal,current && ((text,timing,reasoning)=>{
+          result=await infer(messages,checkpoint && canResume?[resumeTool,...tools]:tools,signal,current && ((text,timing,reasoning)=>{
             log.delta(current,text,reasoning,timing?.predicted_n);
             if (text && !checkpoint) current.text=(current.text+text).slice(-1200);
             if (timing) {
@@ -139,18 +150,20 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     if (checkpoint) {
       const call=result.message.tool_calls?.[0];
       const incomplete=result.finish_reason==='length';
-      const resume=!incomplete && call?.function.name==='continue_thinking';
-      lastDecision=checkpoint+' · '+(incomplete?'Decision limit reached':resume?'Continue':call?'Act':'Finish');
+      const requested=call?.function.name==='continue_thinking';
+      const resume=!incomplete && requested && canResume;
+      lastDecision=checkpoint+' · '+(incomplete?'Decision limit reached':resume?'Continue':requested?'Resume limit reached':call?'Act':'Finish');
       log?.emit('checkpoints','Decision',lastDecision);
       delete turn.checkpoint;
       if (resume) {
+        if (checkpoint==='Repetition') turn.resumedRepetition=true;
         turn.continuations++;
         if (turn.full) makeRoom(context,turn);
         continue;
       }
       // Never execute a partial decision or publish a draft as completed text.
-      if (incomplete) result={message:{role:'assistant',content:''}};
-      if (turn.draft) group.push(turn.draft);
+      if (incomplete || requested) result={message:{role:'assistant',content:''}};
+      if (turn.draft && !turn.repetition) group.push(turn.draft);
       delete turn.draft;
       turn.prefix='';
     }

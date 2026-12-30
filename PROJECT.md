@@ -182,6 +182,10 @@ When context fills, generation hits the optional ceiling, or a repeated passage 
 
 The detector checks the generated text every 32 streaming updates for adjacent identical passages spanning at least 192 characters. Will can set `repetitionCopies` through `set_state` to 2–10 repeats (default 3), or 0 to disable detection. `inspect_runtime` reports cycle and checkpoint statistics.
 
+Will can resume after a repetition checkpoint once per cycle. On a second detection he can act or finish. When a checkpoint ends a repetitive draft, the draft stays out of subsequent working context. Other checkpoint types retain their usual continuation options.
+
+Each cycle's `memory` input reports the saved count (`totalStored`), the attention and incoming text used for matching (`recallQuery`), and the selected results (`spontaneousRecall`). An empty selection can coexist with saved memories. Sessions started before the count was introduced need a restart to display it.
+
 For remote startup, install `will.service` in the systemd user directory and `will-chat.conf` under `will-observe-relay.service.d/`. The unit uses the sibling Will Observe checkout's `relay/chat-terminal.sh`. Reload the user manager and restart only the relay to advertise the start control. Keep Will disabled at login for manual startup. In Will Observe, select **Start Will** on the live overview. Closing Observe leaves the service running.
 
 For a standalone session with the service stopped, run `npm start`. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
