@@ -1,5 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {readFile,stat} from 'node:fs/promises';
+import http from 'node:http';
 import {extname} from 'node:path';
 import {homedir} from 'node:os';
 
@@ -24,37 +25,47 @@ export const model = {
         if (Number.isSafeInteger(limit) && limit>0 && limit<this.contextWindow) return limit;
       } catch { /* Use the startup default until a setting is available. */ }
     }
-    return 4096;
+    // With --no-context-shift llama.cpp stops at the actual remaining slot
+    // capacity, including the rendered tools, media and any continuation.
+    return this.contextWindow-1;
   }
 };
 
 export async function infer(messages,tools,signal) {
   const limit=model.maxTokens;
+  const last=messages.at(-1);
   const body=JSON.stringify({
     model:model.id,messages,max_tokens:limit,stream:false,
+    ...(last?.role==='assistant' && {
+      add_generation_prompt:false,continue_final_message:last.content?'content':'reasoning_content'
+    }),
     tools:tools.map(({name,description,parameters})=>({type:'function',function:{name,description,parameters}}))
   });
   let response,result;
   try {
-    // Allow longer requests when the operator increases the generation budget.
+    // A non-streaming generation can exceed fetch's five-minute headers timeout.
     const timeout=AbortSignal.timeout(Math.max(600_000,limit*150));
-    response=await fetch(baseUrl+'/chat/completions',{
-      method:'POST',signal:signal?AbortSignal.any([signal,timeout]):timeout,redirect:'error',
-      headers:{'Content-Type':'application/json'},body
+    response=await new Promise((resolve,reject)=>{
+      http.request(baseUrl+'/chat/completions',{
+        method:'POST',signal:signal?AbortSignal.any([signal,timeout]):timeout,
+        headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)}
+      },resolve).on('error',reject).end(body);
     });
-    result=await response.json();
+    let json='';
+    response.setEncoding('utf8');
+    for await (const chunk of response) json+=chunk;
+    result=JSON.parse(json);
   } catch (error) {
     if (signal?.aborted) throw error;
-    if (error.name==='TimeoutError' || error instanceof TypeError ||
-        response?.status===429 || response?.status>=500)
+    if (!(error instanceof SyntaxError) || [408,429].includes(response?.statusCode) || response?.statusCode>=500)
       throw Object.assign(Error('Inference unavailable.',{cause:error}),{transient:true});
     throw error;
   }
-  if (!response.ok) {
-    const error=Error('llama.cpp request failed (HTTP '+response.status+').');
+  if (response.statusCode!==200) {
+    const error=Error('llama.cpp request failed (HTTP '+response.statusCode+').');
     if (result.error?.type==='exceed_context_size_error' || /exceed.*context|context.*exceed/i.test(result.error?.message))
       error.code='context_overflow';
-    else error.transient=[408,429,500,502,503,504].includes(response.status);
+    else error.transient=[408,429,500,502,503,504].includes(response.statusCode);
     throw error;
   }
   const choice=result.choices?.[0];

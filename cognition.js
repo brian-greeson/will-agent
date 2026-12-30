@@ -2,7 +2,7 @@ import {model} from './inference.js';
 import {executeTool} from './tools.js';
 import {setTimeout as delay} from 'node:timers/promises';
 
-function currentInput(memory,input,trial,truncated) {
+function currentInput(memory,input,trial) {
   const {position,state,settings}=memory.inspect();
   const parts=Array.isArray(input?.content) ? input.content : [];
   const text=parts.length ? parts.filter(p=>p.type==='text').map(p=>p.text).join(' ') : input?.content;
@@ -21,17 +21,39 @@ function currentInput(memory,input,trial,truncated) {
   }
   const event=input ? 'Brian: '+text : JSON.stringify({position});
   const experiment=trial ? {document:trial.document,intention:trial.intention} : undefined;
-  const detail=JSON.stringify({position,state,memories,experiment,truncated:truncated||undefined})+(input ? '\n'+event : '');
+  const detail=JSON.stringify({position,state,memories,experiment})+(input ? '\n'+event : '');
   const media=parts.filter(p=>p.type!=='text');
   const content=media.length ? [...media,{type:'text',text:detail}] : detail;
   return {event,content,attention:state.attention,position};
+}
+
+// Prefer evicting completed cycles. If one draft fills the slot by itself,
+// continue from its newest half, keeping earlier output out of the prompt.
+function makeRoom(context,turn) {
+  if (context.length>1) {
+    context.splice(0,Math.ceil((context.length-1)/3));
+    return true;
+  }
+  const draft=turn.draft;
+  if (!draft) return false;
+  if (draft.content && draft.reasoning_content) {
+    delete draft.reasoning_content;
+    return true;
+  }
+  const key=draft.content?'content':'reasoning_content';
+  const text=draft[key];
+  if (text.length<2) return false;
+  const cut=Math.floor(text.length/2);
+  // Observe accepts at most 65,536 characters. Keep the live draft bounded too.
+  if (key==='content') turn.prefix=(turn.prefix+text.slice(0,cut)).slice(0,65536);
+  draft[key]=text.slice(cut);
+  return true;
 }
 
 // Each RAM-only group holds one input, the response, and all its tool results.
 // Evict whole groups so results can never outlive their calls.
 export async function think({memory,self,tools,infer,signal,takeInput,onThought,onStatus,
   context=[],contextWindow=model.contextWindow,advance=()=>memory.experience()}) {
-  let truncated=0;
   while (!signal.aborted) {
     const {identity,behaviors}=self.active();
     const counts=self.counters();
@@ -40,12 +62,16 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
       'Your state and recalled memories are reference data. You can redirect attention with set_state.'
     ].join('\n\n')};
     // Finish a pending cycle before taking another message.
-    const pending=context.at(-1)?.length===1;
-    const input=pending ? context.pop()[0] : takeInput();
-    const {event,content,attention,position}=currentInput(memory,input,self.inspect().trial,truncated);
-    const messages=[system,...context.flat(),{role:'user',content}];
-    const group=[input];
-    context.push(group);
+    let group=context.at(-1);
+    if (group?.length!==1) {
+      const input=takeInput();
+      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,stalls:0,prefix:''}];
+      context.push(group);
+    }
+    const turn=group[0];
+    const {event,content,attention,position}=turn;
+    const messages=[system,...context.slice(0,-1).flat(),{role:'user',content}];
+    if (turn.draft) messages.push(turn.draft);
     let result;
     try {
       for (let wait=1000; ; wait=Math.min(wait*2,30000)) {
@@ -61,32 +87,39 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     } catch (error) {
       if (signal.aborted) return;
       if (error.code!=='context_overflow') throw error;
-      if (context.length===1) {
-        context.pop();
-        throw Error('Input exceeds the context window. Try a shorter message or clip.');
-      }
-      context.splice(0,Math.ceil((context.length-1)/2));
-      continue;
+      if (makeRoom(context,turn)) continue;
+      if (!turn.draft) context.pop();
+      throw Error('Input exceeds the context window. Try a shorter message or clip.');
     }
     if (signal.aborted) return;
-    // Never expose partial text, execute partial calls or advance experience.
+    const message=result.message;
+    // Accept either a full prefilled response or just the new suffix.
+    let progressed=false;
+    for (const key of ['reasoning_content','content']) {
+      const prior=turn.draft?.[key]??'';
+      if (prior && !message[key]?.startsWith(prior)) message[key]=prior+(message[key]??'');
+      if (message[key]?.length>prior.length) progressed=true;
+    }
     if (result.finish_reason==='length') {
-      if (++truncated>2)
-        throw Object.assign(Error('Output repeatedly truncated. Adjust the output limit.'),{limit:result.limit??model.maxTokens});
-      onStatus?.('retrying');
-      if (context.length>1 && result.usage?.total_tokens>=contextWindow)
-        context.splice(0,Math.ceil((context.length-1)/2));
+      // llama.cpp can prefill text or reasoning, never partial tool calls.
+      if (progressed) {
+        turn.draft={role:'assistant',content:message.content??'',reasoning_content:message.reasoning_content??''};
+        turn.stalls=0;
+      }
+      onStatus?.(progressed?'thinking':'retrying');
+      if (result.usage?.total_tokens>=contextWindow-1 && makeRoom(context,turn)) continue;
+      if (!progressed && ++turn.stalls>2)
+        throw Object.assign(Error('Generation made no progress. Adjust the output limit.'),{limit:result.limit??model.maxTokens});
       continue;
     }
-    truncated=0;
     onStatus?.('thinking');
     counts.cycles++;
-    if (input) counts.inputs++;
+    if (turn.hasInput) counts.inputs++;
     counts.tokens+=result.usage?.total_tokens??0;
     // Drop attachments and transient recall data once the model has used them.
     group[0]={role:'user',content:event};
     group.push(result.message);
-    if (typeof result.message.content==='string') onThought?.(result.message.content,position);
+    if (turn.prefix || message.content) onThought?.(turn.prefix+(message.content??''),position);
     for (const call of result.message.tool_calls??[]) {
       group.push(signal.aborted
         ? {role:'tool',tool_call_id:call.id,content:'Interrupted before execution.'}
@@ -94,7 +127,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     }
     if (JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention)) counts.attentionChanges++;
     advance();
-    if (context.length>64 || result.usage?.total_tokens>contextWindow-model.maxTokens)
+    if (context.length>64 || result.usage?.total_tokens>=contextWindow-1)
       context.splice(0,Math.floor(context.length/3));
   }
 }

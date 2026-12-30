@@ -176,6 +176,8 @@ Will uses Node.js 26, the local llama.cpp build in `gemma/.runtime/llama-b13793`
 
 Will begins thinking as soon as the model is ready. No introduction or stored birth marker is required. Messages can arrive at any point.
 
+Generation uses the space left in the context window. An output limit set through Observe caps each request within a cycle. When a request reaches its limit, Will continues the unfinished response in RAM before taking new input. A full window drops older completed cycles first, then keeps the newest part of an oversized draft. Only completed responses can trigger tools.
+
 For remote startup, install `will.service` in the systemd user directory and `will-chat.conf` under `will-observe-relay.service.d/`. The unit uses the sibling Will Observe checkout's `relay/chat-terminal.sh`. Reload the user manager and restart only the relay to advertise the start control. Keep Will disabled at login for manual startup. In Will Observe, select **Start Will** on the live overview. Closing Observe leaves the service running.
 
 For a standalone session with the service stopped, run `npm start`. Only the `communicate` tool sends a message to Brian. Use `/pause`, `/resume`, `/status`, `/help` and `/exit` to control the loop. Pausing keeps working context in RAM. Restoring a snapshot or exiting discards it.
