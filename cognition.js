@@ -51,10 +51,24 @@ function makeRoom(context,turn) {
   return true;
 }
 
+const resumeTool={name:'continue_thinking',description:'Continue the unfinished draft.',
+  parameters:{type:'object',properties:{},additionalProperties:false}};
+
+function checkpointPrompt(turn,pending) {
+  const next=pending[0]?.content;
+  const text=Array.isArray(turn.content) ? turn.content.at(-1).text : turn.content;
+  return {role:'user',content:[
+    'Cognitive checkpoint. Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text. You can redirect attention with set_state. Only completed calls run. The following is reference data.',
+    JSON.stringify({reason:turn.checkpoint,original:text.slice(-1500),draft:(turn.draft?.content||turn.draft?.reasoning_content||'').slice(-2400),
+      pendingInputs:pending.length,next:typeof next==='string'?next.slice(0,500):next?'Media waiting':undefined})
+  ].join('\n')};
+}
+
 // Each RAM-only group holds one input, the response, and all its tool results.
 // Evict whole groups so results can never outlive their calls.
-export async function think({memory,self,tools,infer,signal,takeInput,onThought,onStatus,shouldReload,
+export async function think({memory,self,tools,infer,signal,takeInput,pendingInputs=()=>[],onThought,onStatus,shouldReload,
   context=[],contextWindow=model.contextWindow,advance=()=>memory.experience()}) {
+  let lastDecision;
   while (!signal.aborted) {
     const {identity,behaviors}=self.active();
     const counts=self.counters();
@@ -66,14 +80,18 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     let group=context.at(-1);
     if (group?.length!==1) {
       const input=takeInput();
-      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,stalls:0,prefix:'',
+      group=[{...currentInput(memory,input,self.inspect().trial),hasInput:!!input,prefix:'',
         started:Date.now(),continuations:0,generated:0}];
       context.push(group);
     }
     const turn=group[0];
     const {event,content,attention,position}=turn;
-    const messages=[system,...context.slice(0,-1).flat(),{role:'user',content}];
-    if (turn.draft) messages.push(turn.draft);
+    const checkpoint=turn.checkpoint;
+    const messages=checkpoint ? [system,checkpointPrompt(turn,pendingInputs())] :
+      [system,...context.slice(0,-1).flat(),{role:'user',content}];
+    if (!checkpoint && turn.draft) messages.push(turn.draft);
+    const n=memory.inspect().state.repetitionCopies;
+    const copies=n===0 ? 0 : Number.isInteger(n) && n>=2 && n<=10 ? n : 3;
     const live=onThought && generation();
     let result;
     try {
@@ -81,15 +99,17 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
         try {
           const current=live && (live.current={
             started:turn.started,continuations:turn.continuations,previous:turn.generated,
-            text:(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,limit:model.maxTokens
+            text:checkpoint?'':(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,
+            limit:checkpoint?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
           });
-          result=await infer(messages,tools,signal,current && ((text,timing)=>{
-            if (text) current.text=(current.text+text).slice(-1200);
+          result=await infer(messages,checkpoint?[resumeTool,...tools]:tools,signal,current && ((text,timing)=>{
+            if (text && !checkpoint) current.text=(current.text+text).slice(-1200);
             if (timing) {
               current.prompt=timing.cache_n+timing.prompt_n;
               current.generated=timing.predicted_n;
+              current.tokensPerSecond=timing.predicted_per_second;
             }
-          }));
+          }),{checkpoint:!!checkpoint,copies:checkpoint?0:copies});
           break;
         } catch (error) {
           if (!error.transient || signal.aborted) throw error;
@@ -99,7 +119,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
       }
     } catch (error) {
       if (signal.aborted) return;
-      if (error.code!=='context_overflow') throw error;
+      if (checkpoint || error.code!=='context_overflow') throw error;
       if (makeRoom(context,turn)) continue;
       if (!turn.draft) context.pop();
       throw Error('Input exceeds the context window. Try a shorter message or clip.');
@@ -107,32 +127,44 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
       if (live) live.current=null;
     }
     if (signal.aborted) return;
+    turn.generated+=result.usage?.completion_tokens??0;
+    if (checkpoint) {
+      const call=result.message.tool_calls?.[0];
+      const incomplete=result.finish_reason==='length';
+      const resume=!incomplete && call?.function.name==='continue_thinking';
+      lastDecision=checkpoint+' · '+(incomplete?'Decision limit reached':resume?'Continue':call?'Act':'Finish');
+      delete turn.checkpoint;
+      if (resume) {
+        turn.continuations++;
+        if (turn.full) makeRoom(context,turn);
+        continue;
+      }
+      // Never execute a partial decision or publish a draft as completed text.
+      if (incomplete) result={message:{role:'assistant',content:''}};
+      if (turn.draft) group.push(turn.draft);
+      delete turn.draft;
+      turn.prefix='';
+    }
     const message=result.message;
     // Accept either a full prefilled response or just the new suffix.
-    let progressed=false;
     for (const key of ['reasoning_content','content']) {
       const prior=turn.draft?.[key]??'';
       if (prior && !message[key]?.startsWith(prior)) message[key]=prior+(message[key]??'');
-      if (message[key]?.length>prior.length) progressed=true;
     }
-    if (result.finish_reason==='length') {
-      // llama.cpp can prefill text or reasoning, never partial tool calls.
-      if (progressed) {
-        turn.continuations++;
-        turn.generated+=result.usage?.completion_tokens??0;
+    if (result.finish_reason==='length' || result.finish_reason==='repetition') {
+      // Only preserve text. Partial tool calls must be generated again.
+      if (message.content || message.reasoning_content)
         turn.draft={role:'assistant',content:message.content??'',reasoning_content:message.reasoning_content??''};
-        turn.stalls=0;
-      }
-      onStatus?.(progressed?'thinking':'retrying');
-      if (result.usage?.total_tokens>=contextWindow-1 && makeRoom(context,turn)) continue;
-      if (!progressed && ++turn.stalls>2)
-        throw Object.assign(Error('Generation made no progress. Adjust the output limit.'),{limit:result.limit??model.maxTokens});
+      turn.full=result.usage?.total_tokens>=contextWindow-1;
+      if (result.finish_reason==='repetition') turn.repetition=true;
+      turn.checkpoint=result.finish_reason==='repetition'?'Repetition':turn.full?'Context full':'Output limit';
+      onStatus?.('thinking');
       continue;
     }
     onStatus?.('thinking');
     counts.cycles++;
     if (turn.hasInput) counts.inputs++;
-    counts.tokens+=result.usage?.total_tokens??0;
+    counts.tokens+=(result.usage?.prompt_tokens??0)+turn.generated;
     // Drop attachments and transient recall data once the model has used them.
     group[0]={role:'user',content:event};
     group.push(result.message);
@@ -140,7 +172,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,onThought,
     for (const call of result.message.tool_calls??[]) {
       group.push(signal.aborted
         ? {role:'tool',tool_call_id:call.id,content:'Interrupted before execution.'}
-        : await executeTool(tools,call,counts));
+        : await executeTool(tools,call,counts,{
+            contextCapacity:contextWindow,contextUsed:result.usage?.total_tokens,thoughtTokens:turn.generated,
+            continuations:turn.continuations,elapsedMs:Date.now()-turn.started,pendingInputs:pendingInputs().length,
+            repetition:!!turn.repetition,repetitionCopies:copies,lastDecision
+          }));
     }
     if (JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention)) counts.attentionChanges++;
     advance();

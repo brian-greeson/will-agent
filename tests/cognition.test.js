@@ -51,6 +51,10 @@ test('a full window continues the same cycle and executes only the finished call
     onThought:text=>thoughts.push(text),advance:()=>controller.abort(),
     async infer(messages) {
       const last=messages.at(-1);
+      if (messages.at(-1).content?.startsWith('Cognitive checkpoint')) {
+        assert.equal(sent.length,0);
+        return {message:{role:'assistant',tool_calls:[{function:{name:'continue_thinking',arguments:'{}'}}]}};
+      }
       if (++requests===1) return {finish_reason:'length',usage:{total_tokens:100},
         message:{role:'assistant',reasoning_content:'abcd',tool_calls:[call]}};
       if (requests===2) {

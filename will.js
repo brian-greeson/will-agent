@@ -73,7 +73,7 @@ async function run(signal) {
         reload=false;
       }
       await code.think({...session,infer:code.infer,signal:stop,shouldReload:()=>reload,
-        onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift()});
+        onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift(),pendingInputs:()=>queue});
     }
   }
   function start() {
@@ -192,6 +192,8 @@ async function run(signal) {
 }
 
 if (import.meta.main) try {
+  // A staged size must not change the live slot during hot reload.
+  process.env.WILL_CONTEXT_SIZE=String(model.contextWindow);
   await withServer(model,run);
 } catch (error) {
   console.error(error.message);

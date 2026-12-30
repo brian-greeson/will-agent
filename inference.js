@@ -13,27 +13,35 @@ export function contextSize(value = '32768') {
   return size;
 }
 
+function setting(path) {
+  try { return readFileSync(path,'utf8').trim(); } catch { return undefined; }
+}
+
 export const model = {
   id: 'gemma4-12b-abliterated',
   baseUrl,
-  contextWindow: contextSize(process.env.WILL_CONTEXT_SIZE),
+  contextWindow: contextSize(process.env.WILL_CONTEXT_SIZE ?? (process.env.WILL_OUTPUT_LIMIT_FILE && setting(process.env.WILL_OUTPUT_LIMIT_FILE+'.context'))),
   get maxTokens() {
-    const file=process.env.WILL_OUTPUT_LIMIT_FILE;
-    if (file) {
-      try {
-        const limit=Number(readFileSync(file,'utf8'));
-        if (Number.isSafeInteger(limit) && limit>0 && limit<this.contextWindow) return limit;
-      } catch { /* Use the startup default until a setting is available. */ }
-    }
+    const limit=Number(setting(process.env.WILL_OUTPUT_LIMIT_FILE));
+    if (Number.isSafeInteger(limit) && limit>0 && limit<this.contextWindow) return limit;
     // With --no-context-shift llama.cpp stops at the actual remaining slot
     // capacity, including the rendered tools, media and any continuation.
     return this.contextWindow-1;
   }
 };
 
-// Assemble the same assistant message as a non-streaming request. Only ordinary
-// text and numeric timings reach the preview, never reasoning or tool arguments.
-async function readStream(response,preview) {
+// Check a bounded suffix for adjacent identical runs, including short loops.
+export function repeating(text,copies) {
+  if (!copies || text.length<192) return false;
+  for (let n=1;n<=Math.min(512,Math.floor(text.length/copies));n++) {
+    const length=n*Math.max(copies,Math.ceil(192/n));
+    if (length<=text.length && text.slice(-length,-n)===text.slice(-length+n)) return true;
+  }
+  return false;
+}
+
+async function readStream(response,preview,copies) {
+  let checked=0;
   const message={role:'assistant'};
   let pending='',finish_reason,usage;
   for await (const chunk of response) {
@@ -61,18 +69,26 @@ async function readStream(response,preview) {
         call.function.name+=part.function?.name??'';
         call.function.arguments+=part.function?.arguments??'';
       }
-      preview(delta.content,event.timings);
+      preview?.(delta.content,event.timings);
+      if (copies && ++checked%32===0 && !message.tool_calls &&
+          repeating(message.content || message.reasoning_content || '',copies)) {
+        const t=event.timings;
+        const usage=t && {completion_tokens:t.predicted_n,total_tokens:t.prompt_n+t.cache_n+t.predicted_n};
+        return {choices:[{message,finish_reason:'repetition'}],usage};
+      }
     }
   }
   throw Error('Incomplete generation stream.');
 }
 
-export async function infer(messages,tools,signal,preview) {
-  const limit=model.maxTokens;
+export async function infer(messages,tools,signal,preview,{checkpoint=false,copies=0}={}) {
+  const limit=checkpoint ? 384 : model.maxTokens;
+  const stream=!!(preview || copies);
   const last=messages.at(-1);
   const body=JSON.stringify({
-    model:model.id,messages,max_tokens:limit,stream:!!preview,
-    ...(preview && {stream_options:{include_usage:true},timings_per_token:true}),
+    model:model.id,messages,max_tokens:limit,stream,
+    ...(checkpoint && {chat_template_kwargs:{enable_thinking:false}}),
+    ...(stream && {stream_options:{include_usage:true},timings_per_token:true}),
     ...(last?.role==='assistant' && {
       add_generation_prompt:false,continue_final_message:last.content?'content':'reasoning_content'
     }),
@@ -89,8 +105,8 @@ export async function infer(messages,tools,signal,preview) {
       },resolve).on('error',reject).end(body);
     });
     response.setEncoding('utf8');
-    if (response.statusCode===200 && preview && response.headers['content-type']?.includes('text/event-stream'))
-      result=await readStream(response,preview);
+    if (response.statusCode===200 && stream && response.headers['content-type']?.includes('text/event-stream'))
+      result=await readStream(response,preview,copies);
     else {
       let json='';
       for await (const chunk of response) json+=chunk;

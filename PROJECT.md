@@ -176,7 +176,11 @@ Will uses Node.js 26, the local llama.cpp build in `gemma/.runtime/llama-b13793`
 
 Will begins thinking as soon as the model is ready. No introduction or stored birth marker is required. Messages can arrive at any point.
 
-Generation uses the space left in the context window. An output limit set through Observe caps each request within a cycle. When a request reaches its limit, Will continues the unfinished response in RAM before taking new input. A full window drops older completed cycles first, then keeps the newest part of an oversized draft. Only completed responses can trigger tools.
+**Runtime → Session** stages a context size for the next start. A blank output ceiling uses the remaining context automatically. The ceiling applies to regular generation requests. Checkpoints have their own 384-token decision budget.
+
+When context fills, generation hits the optional ceiling, or a repeated passage is detected, Will can resume his draft, use a tool or finish the cycle. A checkpoint can preview waiting input without consuming it. A decision that runs out of tokens ends the cycle without executing incomplete calls. Older cycles leave the window first, followed by the oldest part of a draft if necessary. Only completed responses can trigger tools.
+
+The detector checks the generated text every 32 streaming updates for adjacent identical passages spanning at least 192 characters. Will can set `repetitionCopies` through `set_state` to 2–10 repeats (default 3), or 0 to disable detection. `inspect_runtime` reports cycle and checkpoint statistics.
 
 For remote startup, install `will.service` in the systemd user directory and `will-chat.conf` under `will-observe-relay.service.d/`. The unit uses the sibling Will Observe checkout's `relay/chat-terminal.sh`. Reload the user manager and restart only the relay to advertise the start control. Keep Will disabled at login for manual startup. In Will Observe, select **Start Will** on the live overview. Closing Observe leaves the service running.
 
