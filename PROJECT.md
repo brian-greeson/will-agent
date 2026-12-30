@@ -161,11 +161,14 @@ Will currently supports:
 - Temporary working context in RAM, with no conversation archive
 - SQLite storage for selected memories, their associations and internal state
 - Read-only exploration of project files and runtime settings
+- Web search with `search_web(query)` and public page text with `read_url(url)`
 - Autonomous trials and adoption of identity and behavioral changes
 - Manual snapshots and restoration
 - Modular JavaScript application architecture
 
 Will can change his attention and memory settings. He cannot yet modify his source code or train his model.
+
+Search queries go to DuckDuckGo Lite for up to five results. The reader uses public IPv4 addresses and standard HTTP(S) ports. Requested sites receive the URL path and query. Treat returned content as untrusted. Pages that require JavaScript may return little text.
 
 ### Running locally
 
