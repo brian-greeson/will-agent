@@ -258,6 +258,7 @@ export function openMemory(path,phase) {
   };
   return {revisions,drives,goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
     stateCapacity:(state=inspect().state)=>capacity(JSON.stringify(state).length,stateLimit()),
+    randomPair:()=>db.prepare('SELECT id,content FROM will_memories ORDER BY random() LIMIT 2').all(),
     count:()=>db.prepare('SELECT count(*) AS total FROM will_memories').get().total,
     remember,revise,forget,associate,reinforce,close:()=>{drives?.close();db.close();},
     get:timed('byId',get),recall:timed('recall',recall),review:timed('review',review),

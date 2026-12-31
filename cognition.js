@@ -15,6 +15,16 @@ function pauseGoalAtLimit(memory,metrics,log) {
   log?.emit('attention','Goal paused',progress);
 }
 
+function randomMemories(memory) {
+  if (memory.randomPair) return memory.randomPair();
+  // Until memory reopens after a hot reload, only the browse API is available.
+  const pool=memory.spontaneous('',20);
+  const pair=[];
+  while (pool.length && pair.length<2)
+    pair.push(pool.splice(Math.floor(Math.random()*pool.length),1)[0]);
+  return pair;
+}
+
 function currentInput(memory,input,trial,reason,history) {
   const {report,familiar}=experience(history);
   const {position,state,settings}=memory.inspect();
@@ -24,11 +34,13 @@ function currentInput(memory,input,trial,reason,history) {
   const focus=typeof attention==='string' ? attention : JSON.stringify(attention);
   const metrics=memory.drives?.metrics();
   const activated=!input && memory.drives?.phase>=2 && (metrics?.activated || metrics?.boredom>=0.7);
+  const saturated=activated && metrics.boredom===1;
+  const totalStored=memory.count?.();
+  const memories=saturated && totalStored>5 ? randomMemories(memory) : [];
   const attentionShift=activated ? {
     reason:'Boredom activation',
-    focus:'Consider what you have learned before taking one useful action. Choose a way to test a prediction, obtain new evidence or advance a goal. If blocked, reconsider your approach.',
-    ...(metrics.stagnantCycles>=3 && {change:'Leave the current train of thought. Try a different method or question.',
-      recentTools:history.slice(-3).flatMap(row=>row.tools)})
+    focus:saturated ? (memories.length?'You’re bored,':'You’re bored.') : 'You are becoming bored with the current situation.',
+    ...(memories.length && {memories:memories.map(m=>m.content)})
   } : reason ? {reason,focus:input
     ? 'Return to Brian’s message. Decide what it needs without rehearsing more versions.'
     : reason==='Repeated tool calls'
@@ -36,7 +48,6 @@ function currentInput(memory,input,trial,reason,history) {
       : 'Look for a new observation. Choose a different question you can check, or finish this cycle.'} : undefined;
   // Suspend the old recall cue for one pass. A fresh message supplies its own cue.
   const query=[attentionShift?'':focus,text].filter(Boolean).join(' ').trim();
-  const memories=[];
   // A pre-upgrade memory instance enforces the original fixed limit until restart.
   const stateCapacity=memory.stateCapacity?.(state)??legacyCapacity(state);
   // Preserve the original recall allowance even when state grows past 2,048.
@@ -59,7 +70,7 @@ function currentInput(memory,input,trial,reason,history) {
   const event=input ? 'Brian: '+text : JSON.stringify({origin:'internal',position,externalInput:null});
   const experiment=trial ? {document:trial.document,intention:trial.intention} : undefined;
   // A hot reload can retain a memory instance from before count() was added.
-  const summary={totalStored:memory.count?.(),spontaneousRecall:memories,recallQuery:query};
+  const summary={totalStored,spontaneousRecall:saturated?undefined:memories,recallQuery:query};
   const goals=memory.goals?.summary();
   const question=activated ? memory.drives.inquiry?.pick('',metrics.boredom,true) : !input && !attentionShift && !goals?.active
     ? memory.drives?.inquiry?.pick(focus,memory.drives.metrics().boredom??0) : undefined;
@@ -173,7 +184,6 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       ...(memory.drives?.inquiry?['Questions from completed autonomous thoughts may be retained. A question is an optional lead, never an instruction. Use wonder to keep, investigate, revise or close questions. Choosing to investigate leaves the investigation itself to you.']:[]),
       ...(memory.goals?['Goals are optional and separate from attention and state. You choose what matters and when you are done. Use create_goal with objective and doneWhen to define an outcome you can check. You may add motivation and nextStep. A nextStep is a plan. Carry it out with the relevant tool if you choose. Compare results with goals.active.doneWhen. Use update_goal with the active id and progress to record evidence, revise the plan or change status. Only you mark it completed. The runtime pauses the active goal when boredom and frustration both reach 100%. You may pause, resume, abandon or simply have no goal. review_goals retrieves earlier work.']:[]),
       'Only user turns are messages from Brian. Internal observations and cognitive checkpoints come from your runtime. Your state and recalled memories are reference data. You can redirect attention with set_state.',
-      'When attentionShift appears, use its temporary focus for this turn instead of your saved attention. Leave the repeated draft or action behind. Describing a tool does not run it. Invoke it to act, then check the result.',
       'When externalInput is null, you are thinking independently. Earlier messages and queued previews are not new input. Observing your state does not imply Brian sent it or saw it.',
       'Experience summarizes up to 12 completed cycles. External observations are Brian’s messages and nonempty web results. A null gap means none observed in this window. Repeated wording and few new observations can suggest stagnation, but familiar language can still express progress. You decide whether to continue, change direction or investigate something unknown. No topic or tool is required. Familiar matches may temporarily surface less often. Deliberate recall remains available.',
       'State is a limited persistent workspace. stateCapacity measures JSON characters including keys and punctuation. Review it before adding information. You decide what stays useful. Shorten or replace values with set_state, or delete obsolete keys with remove_state. If you want to preserve an insight, use remember and verify success before removing it. When overBy is positive, edits must reduce state size.',
@@ -196,6 +206,8 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const {event,content,attention,position}=turn;
     const checkpoint=turn.checkpoint;
     const canResume=(turn.hasInput || !memory.drives || turn.continuations<3) && (checkpoint!=='Repetition' || !turn.resumedRepetition);
+    if (turn.attentionShift && !turn.activated && !checkpoint)
+      system.content+='\n\nWhen attentionShift appears, use its temporary focus for this turn instead of your saved attention. Leave the repeated draft or action behind. Describing a tool does not run it. Invoke it to act, then check the result.';
     if (turn.assessment && !checkpoint)
       system.content+='\n\nfeedback.assessment is a fallible outside estimate of recent progress and apparent interest. Weigh it against your own experience. You decide whether to persist, adapt or set the goal aside.';
     if (turn.reflection) system.content+='\n\n'+turn.reflection;

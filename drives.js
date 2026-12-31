@@ -91,6 +91,14 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     ?? {cycle:0,seen:[],recent:[],metrics:{}};
   const save=db.prepare('UPDATE will_internal SET drives=? WHERE id=1');
   function persist() { save.run(JSON.stringify(data)); }
+  // Keep the run counter intact. Each newly opened session gets its own grace period.
+  const boredomAfter=data.cycle+50;
+  let boredomStreak=0;
+  if (phase>=2 && (data.metrics.boredom || data.metrics.activated || data.previous?.boredom || data.previous?.activated)) {
+    Object.assign(data.metrics,{boredom:0,activated:false,relief:0});
+    data.previous={...data.previous,boredom:0,activated:false};
+    persist();
+  }
   const classifier=phase>=5?metacognition():undefined;
   const health=data.toolHealth??={};
   const bindLab=factory=>factory(data,persist);
@@ -250,8 +258,11 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
       // observations accumulate without being used to answer a question.
       const reward=supported?0.55:compared?0.30:discovery?0.40:
         fresh?0.12+0.24*observed/(1+0.08*(data.unintegrated??0)):credit?0.08:0;
-      const pressure=idle && !credit
-        ? 0.00625+0.01*familiarity+0.00225*Math.min(10,data.stale)
+      // Stagnation remains observable during startup without banking pressure.
+      if (productive) boredomStreak=0;
+      else if (idle && cycle>boredomAfter) boredomStreak++;
+      const pressure=cycle>boredomAfter && idle && !credit
+        ? 0.00625+0.01*familiarity+0.00225*Math.min(10,boredomStreak)
         : 0;
       const boredom=clamp(previous+pressure-reward);
       // A plan can take the edge off but cannot release the activation latch.

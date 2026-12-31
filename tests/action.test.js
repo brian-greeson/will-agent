@@ -31,6 +31,7 @@ const run={action:'run',project:'growth',program:'x 2 *',expected:7,confidence:0
 test('thoughts never relieve boredom, and plan credit cannot be farmed or end action focus',async t=>{
   const {memory,act,complete}=runtime(t);
   t.after(()=>memory.close());
+  for (let i=0;i<50;i++) memory.drives.complete({recalled:[],hasInput:true},{},[]);
   let previous=0;
   for (let i=0;i<40;i++) {
     const metrics=complete({content:'My plan is '+i,reasoning_content:'New thought '+i});
@@ -61,7 +62,7 @@ test('activation replaces stale attention on the next autonomous inference even 
   t.after(()=>memory.close());
   memory.setState('attention','old focus');
   memory.goals.create({objective:'Investigate',doneWhen:'Verified'});
-  for(let i=0;i<30 && !memory.drives.metrics().activated;i++) complete({content:'Reflecting '+i});
+  for(let i=0;i<80 && !memory.drives.metrics().activated;i++) complete({content:'Reflecting '+i});
   assert.equal(memory.drives.metrics().activated,true);
   const controller=new AbortController();
   let cycle=0;
@@ -74,7 +75,9 @@ test('activation replaces stale attention on the next autonomous inference even 
         assert.equal(input.state.attention,'old focus');
         assert.equal(options.checkpoint,false);
       } else {
-        assert.match(input.attentionShift.focus,/taking one useful action/);
+        assert.deepEqual(input.attentionShift,{reason:'Boredom activation',
+          focus:'You are becoming bored with the current situation.'});
+        assert.doesNotMatch(messages[0].content,/Leave the repeated draft|When attentionShift appears/);
         assert.equal(input.memory.recallQuery,'');
         assert.equal(input.state.attention,input.attentionShift.focus);
         assert.equal(options.checkpoint,false);
@@ -139,10 +142,48 @@ test('self edits need measured improvement, preserve revisions and reject extern
   assert.equal(readFileSync(file,'utf8'),'initial');
 });
 
+test('maximum boredom samples two memories only when more than five are stored',async t=>{
+  const {memory,self,tools}=runtime(t);
+  t.after(()=>memory.close());
+  const saved=Array.from({length:6},(_,i)=>'Memory '+i);
+  const controller=new AbortController();
+  let cycle=0;
+  t.mock.method(memory.drives,'metrics',()=>({boredom:cycle===8?0.9999:1,stagnantCycles:30}));
+  await think({memory,self,tools,signal:controller.signal,takeInput:()=>cycle===7?{content:'Hello'}:undefined,
+    advance(){
+      if (cycle<6) memory.remember(saved[cycle]);
+      if (++cycle===9) controller.abort();
+    },
+    async infer(messages){
+      const observation=JSON.parse(messages.at(cycle===7?-2:-1).content);
+      const shift=observation.attentionShift;
+      assert.doesNotMatch(messages[0].content,/Leave the repeated draft|When attentionShift appears/);
+      if (cycle===7) assert.equal(shift,undefined);
+      else if (cycle===8) {
+        assert.equal(shift.focus,'You are becoming bored with the current situation.');
+        assert.equal(shift.memories,undefined);
+      } else {
+        assert.equal(shift.focus,cycle>5?'You’re bored,':'You’re bored.');
+        if (cycle<=5) {
+          assert.equal(shift.memories,undefined);
+          assert.doesNotMatch(messages.at(-1).content,/Memory [0-5]/);
+        }
+        const texts=shift.memories??[];
+        assert.equal(texts.length,cycle>5?2:0);
+        assert.equal(new Set(texts).size,texts.length);
+        for (const text of texts) {
+          assert.ok(saved.slice(0,cycle).includes(text));
+          assert.equal(messages.at(-1).content.split(text).length,2);
+        }
+      }
+      return {message:{role:'assistant',content:'Thinking'}};
+    }});
+});
+
 test('even maximum boredom allows a checkpoint to continue thinking',async t=>{
   const {memory,self,tools,complete}=runtime(t);
   t.after(()=>memory.close());
-  for (let i=0;i<50;i++) complete({content:'Repeated'});
+  for (let i=0;i<100;i++) complete({content:'Repeated'});
   assert.equal(memory.drives.metrics().boredom,1);
   const controller=new AbortController();
   let step=0;
@@ -206,7 +247,7 @@ test('a reload with both scores at maximum pauses the goal before inference',asy
   const {memory,self,tools,complete}=runtime(t);
   t.after(()=>memory.close());
   memory.goals.create({objective:'Test logic',doneWhen:'Verified'});
-  for (let i=0;i<50;i++)
+  for (let i=0;i<100;i++)
     complete({tool_calls:[call('lab',{})]},[{content:'Tool error: invalid'}]);
   assert.equal(memory.drives.metrics().frustration,1);
   assert.equal(memory.drives.metrics().boredom,1);

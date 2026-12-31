@@ -43,12 +43,42 @@ test('2. stagnation brings neglected memories back without changing attention or
   assert.equal(m.recall('familiar')[0].id,1);
   const old=m.drives.metrics();
   const next=step(m,'','read_file','new knowledge');
-  assert.ok(next.boredom<old.boredom && next.noveltySeeking<old.noveltySeeking);
+  assert.equal(next.boredom,0);
+  assert.ok(next.noveltySeeking<old.noveltySeeking);
+});
+
+test('the first 50 cycles after each start have no boredom, even after saturation',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'will-start-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'test.sqlite');
+  for (const start of [0,100]) {
+    const m=openMemory(file,5);
+    try {
+      if (start) {
+        assert.equal(m.drives.metrics().cycle,start);
+        assert.equal(m.drives.metrics().boredom,0);
+        assert.equal(m.drives.metrics().activated,false);
+      }
+      for (let i=1;i<=50;i++) {
+        const metrics=step(m,'same thought');
+        assert.equal(metrics.cycle,start+i);
+        assert.equal(metrics.boredom,0);
+        assert.equal(metrics.activated,false);
+        assert.equal(metrics.relief,0);
+      }
+      const next=step(m,'same thought');
+      assert.ok(next.boredom>0 && next.boredom<=0.0185);
+      for (let i=52;i<=100;i++) step(m,'same thought');
+      assert.equal(m.drives.metrics().boredom,1);
+      assert.equal(m.drives.metrics().activated,true);
+    } finally { m.close(); }
+  }
 });
 
 test('boredom builds gradually and distinct observations give lasting relief',t=>{
   const m=setup(t,5);
   const idle=()=>step(m,'same thought');
+  for (let i=0;i<50;i++) step(m,'',undefined,'',{}, {hasInput:true});
   const first=idle();
   assert.ok(Math.abs(first.boredom-0.0085)<1e-9);
   for(let i=1;i<18;i++) idle();
