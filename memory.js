@@ -74,6 +74,8 @@ export function openMemory(path,phase) {
         strength REAL, PRIMARY KEY(a,b), CHECK(a<b)
       );
     `);
+    if (!db.prepare("PRAGMA table_info(will_internal)").all().some(c=>c.name==='revisions'))
+      db.exec("ALTER TABLE will_internal ADD COLUMN revisions TEXT");
     goals=openGoals(db);
     drives=openDrives(db,phase);
   } catch (error) { db.close(); throw error; }
@@ -247,7 +249,14 @@ export function openMemory(path,phase) {
       return result;
     };
   }
-  return {drives,goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
+  const revisions={
+    list:()=>JSON.parse(db.prepare('SELECT revisions FROM will_internal WHERE id=1').get().revisions??'[]'),
+    save(record) {
+      const records=[...this.list(),record].slice(-12);
+      db.prepare('UPDATE will_internal SET revisions=? WHERE id=1').run(JSON.stringify(records));
+    }
+  };
+  return {revisions,drives,goals,inspect,configure,experience,setState,removeState:key=>setState(key,undefined),
     stateCapacity:(state=inspect().state)=>capacity(JSON.stringify(state).length,stateLimit()),
     count:()=>db.prepare('SELECT count(*) AS total FROM will_memories').get().total,
     remember,revise,forget,associate,reinforce,close:()=>{drives?.close();db.close();},

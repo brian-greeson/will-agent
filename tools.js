@@ -66,9 +66,15 @@ export function createTools(memory,communicate,self) {
         } catch { throw Error('Visitor statistics unavailable.'); }
       })
     ]:[]),
+    ...(memory.drives?.lab?[
+      tool('lab','Run a numeric simulation in an isolated language. Supply project, program, expected final value and confidence (0–1). Each step replaces x with the result of a space-separated postfix expression using x, step i (from 1), decimals and + - * / % min max < >. Example: x 2 * with start 1 and steps 3 yields 8. Defaults start 0, steps 10. History lists recent runs, read takes id. Run with id to reuse a saved program and project with new inputs.',
+        {action:{...text,enum:['run','history','read']},id,project:text,program:text,
+          start:{type:'number'},steps:{type:'integer',minimum:1,maximum:128},
+          expected:{type:'number'},confidence:impact},['action'],memory.drives.lab)
+    ]:[]),
     ...(memory.drives?.inquiry?[
-      tool('wonder','ask with question, list open questions (optional id for next page), or supply id to investigate, revise with question, resolve with answer, or abandon. Use up to 300 characters per field.',
-        {action:{...text,enum:['ask','list','investigate','revise','resolve','abandon']},id,question:text,answer:text},
+      tool('wonder','ask with question, list open questions (optional id for next page), or supply id to investigate (optional nextStep, motivation and finding), revise with question, resolve with answer, or abandon. Use up to 300 characters per field.',
+        {action:{...text,enum:['ask','list','investigate','revise','resolve','abandon']},id,question:text,answer:text,nextStep:text,motivation:text,finding:text},
         ['action'],memory.drives.inquiry.wonder)
     ]:[]),
     ...(memory.goals?[
@@ -121,8 +127,10 @@ export function createTools(memory,communicate,self) {
     tool('experiment','Try a complete replacement of your identity (including core desire) or behavior from the next cycle. State what you want to observe. One trial at a time, in RAM.',
       {document:{type:'string',enum:['identity','behavior']},content:text,intention:text},
       ['document','content','intention'],a=>self.experiment(a.document,a.content,a.intention)),
-    tool('adopt_change','Make the active trial permanent, replacing the document on disk without a backup.',
+    tool('adopt_change','Adopt a trial with a backup after at least five autonomous cycles each, improving productive cycles or errors by 0.1 per cycle without worsening the other. Check inspect_runtime first.',
       {},[],()=>self.adopt()),
+    tool('rollback_change','Restore the latest matching saved document version when a change regresses. Discard active trials first.',
+      {},[],()=>self.rollback()),
     tool('discard_change','End the trial and return to the previously adopted document.',
       {},[],()=>self.discard()),
     ...exploration(import.meta.dirname),

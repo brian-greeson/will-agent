@@ -1,3 +1,4 @@
+import {laboratory} from './tools/lab.js';
 import {questions} from './curiosity.js';
 import {hash} from 'node:crypto';
 import {terms} from './tools/experience.js';
@@ -41,11 +42,37 @@ function feedback(prior,actions,results,previous) {
   return {attempts,surprise,unexpected,frustration:clamp(frustration)};
 }
 
-function observations(turn,calls,results) {
+function parsed(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+// A successful goal write must actually supply a next step. Rewording or
+// replacing plans cannot earn more credit until new evidence arrives.
+function savedPlan(actions,results) {
+  for (const [i,{function:call}] of actions.entries()) {
+    if (!['create_goal','update_goal','wonder'].includes(call.name)) continue;
+    const args=parsed(call.arguments);
+    const step=args?.nextStep;
+    if (typeof step!=='string' || !/[\p{L}\p{N}]/u.test(step)) continue;
+    const result=parsed(results[i]?.content);
+    const saved=call.name==='wonder'
+      ? args.action==='investigate' && result?.status==='open' && result.nextStep===step.trim()
+      : result?.goal?.status==='active' && result.goal.nextStep===step.trim();
+    if (saved) return digest(step.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim());
+  }
+}
+
+function observations(turn,calls,results,actions) {
   const found=[];
   if (turn.hasInput && turn.incomingText?.trim()) found.push(['input',turn.incomingText]);
   for (const [i,name] of calls.entries()) {
     let text=results[i]?.content?.trim();
+    if (name==='lab' && parsed(actions[i].function.arguments)?.action==='run') {
+      const run=parsed(text);
+      // Ignore labels, predictions and run IDs when comparing outcomes.
+      if (run?.series) found.push([name,JSON.stringify(run.series),run]);
+      continue;
+    }
     if (!sources.has(name) || !text || /^(Tool error:|Interrupted|\[\]|\(empty\))/.test(text)) continue;
     if (name==='read_url') text=text.split('\n').slice(1).join(' ').trim();
     if (name==='read_file') text=text.replace(/^\d+\t/gm,'');
@@ -63,6 +90,7 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     ?? {cycle:0,seen:[],recent:[],metrics:{}};
   const save=db.prepare('UPDATE will_internal SET drives=? WHERE id=1');
   function persist() { save.run(JSON.stringify(data)); }
+  const lab=phase>=5?laboratory(data,persist):undefined;
   const inquiry=phase>=3?questions(data,persist,phase,sketch):undefined;
   // Trials disappear on restart. Keep the pending comparison equally short-lived.
   let comparison,encoder;
@@ -74,13 +102,20 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
       if (name==='experiment') comparison=undefined;
       if (name==='inspect_runtime') {
         const {trial,baseline,during}=result?.self??{};
-        if (trial && baseline?.cycles>=3 && during?.cycles>=3) {
+        if (trial && result.self.comparison) {
+          const {ready,progress,errors}=result.self.comparison;
+          comparison=ready?{document:trial.document,failures:errors,shifts:progress}:undefined;
+        } else if (trial && baseline?.cycles>=3 && during?.cycles>=3) {
           const difference=(key)=>during[key]/during.cycles-baseline[key]/baseline.cycles;
           comparison={document:trial.document,failures:difference('failures'),
             shifts:difference('attentionChanges')};
         }
       }
       if (name==='adopt_change' || name==='discard_change') {
+        if (result?.result?.improved) {
+          comparison=undefined;
+          return true;
+        }
         const checked=comparison && (result?.adopted??result?.discarded)===comparison.document;
         const change=checked && Math.max(Math.abs(comparison.failures),Math.abs(comparison.shifts));
         comparison=undefined;
@@ -142,13 +177,28 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     const ids=turn.recalled.map(m=>m.id);
     const recurring=ids.filter(id=>prior.some(r=>r.ids.includes(id))).length/(ids.length||1);
     const familiarity=clamp(0.35*repetition+0.25*repeatedAction+0.25*repeatedOutcome+0.15*recurring);
-    let novelty=0;
-    for (const [source,text] of observations(turn,calls,results)) {
+    let novelty=0,observed=0,discovery=false,attempted=false;
+    let creditedTool;
+    const evidence=observations(turn,calls,results,actions);
+    for (const [source,text,run] of evidence) {
       const item=sketch(text);
-      const known=Math.max(0,...data.seen.map(s=>similarity(item,s)));
+      const known=run?Number(data.seen.some(s=>s.key===item.key)):
+        Math.max(0,...data.seen.map(s=>similarity(item,s)));
       novelty=Math.max(novelty,1-known);
+      if (source!=='input') {
+        attempted=true;
+        if (known<0.95) {
+          if (!discovery && (run || observed<1-known)) creditedTool=source;
+          observed=Math.max(observed,1-known);
+          if (run) {
+            discovery=true;
+            data.prediction={cycle,matched:run.matched,expected:run.expected,actual:run.actual,
+              confidence:run.confidence,project:run.project};
+          }
+        }
+      }
       if (phase>=4 && known<0.95)
-        inquiry.observe({key:item.key,words:item.words,source,cycle});
+        inquiry.observe({key:item.key,words:item.words,source,cycle,...(run && {run:run.id})});
       data.seen=data.seen.filter(s=>s.key!==item.key);
       data.seen.push({...item,cycle,source});
       if (data.seen.length>96) data.seen.shift();
@@ -169,26 +219,67 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     }
     if (phase>=2) {
       const old=data.previous??{};
-      const relief=phase>=4?0.32/(1+0.65*data.unintegrated):0.32;
-      const boredom=clamp((old.boredom??0)+0.02+0.11*familiarity-relief*novelty-0.4*progress);
+      const previous=old.boredom??0;
+      const fresh=observed>0;
+      const plan=savedPlan(actions,results);
+      const credit=plan && !data.planned && !data.plans?.includes(plan);
+      if (credit && !fresh) {
+        data.plans=[...(data.plans??[]),plan].slice(-64);
+        data.planned=true;
+      }
+      if (fresh) data.planned=false;
+      // An input or pending credit from another cycle cannot make a
+      // thought-only turn rewarding. Only completed actions qualify.
+      const supported=progress===1 && calls.includes('wonder');
+      const compared=progress===0.5 && (calls.includes('adopt_change') || calls.includes('discard_change'));
+      const productive=fresh || supported || compared;
+      const idle=!turn.hasInput && !productive;
+      data.stale=productive?0:(data.stale??0)+Number(idle);
+      data.thoughts=turn.hasInput?data.thoughts??0:calls.length?0:(data.thoughts??0)+1;
+      data.autonomous=(data.autonomous??0)+Number(!turn.hasInput);
+      data.productive=(data.productive??0)+Number(!turn.hasInput && productive);
+      data.sinceObservation=fresh?0:(data.sinceObservation??0)+Number(!turn.hasInput);
+      if (discovery || supported) data.lastDiscovery=cycle;
+      // Fresh evidence always helps. Only the novelty bonus fades when
+      // observations accumulate without being used to answer a question.
+      const reward=supported?0.55:compared?0.30:discovery?0.40:
+        fresh?0.12+0.24*observed/(1+0.08*(data.unintegrated??0)):credit?0.08:0;
+      const pressure=idle && !credit
+        ? 0.00625+0.01*familiarity+0.00225*Math.min(10,data.stale)
+        : 0;
+      const boredom=clamp(previous+pressure-reward);
+      // A plan can take the edge off but cannot release the activation latch.
+      const activated=boredom>=0.7 || ((old.activated || previous>=0.7) && !(productive && boredom<0.4));
+      const reason=supported?'answer':compared?'comparison':discovery?'experiment':fresh?'observation':
+        credit?'plan':turn.hasInput?'input':attempted?'repeated':calls.length?'noProgress':'thinking';
+      const actionTaken=creditedTool??calls.find(name=>sources.has(name) ||
+        ['create_goal','update_goal','lab','wonder','adopt_change','discard_change'].includes(name));
+      Object.assign(data.metrics,{activated,reason,...(actionTaken && {action:actionTaken}),relief:Math.max(0,previous-boredom),
+        thoughtCycles:data.thoughts,stagnantCycles:data.stale,sinceObservation:data.sinceObservation,
+        productiveRate:data.productive/Math.max(1,data.autonomous),productive,
+        ...(data.lastDiscovery && {sinceDiscovery:cycle-data.lastDiscovery}),
+        ...(data.focus && {investigation:data.focus})});
       const noveltySeeking=clamp((old.noveltySeeking??0)+0.035-0.4*novelty);
       Object.assign(data.metrics,{boredom,noveltySeeking});
-      data.previous={boredom,noveltySeeking};
+      data.previous={boredom,noveltySeeking,activated};
     }
     if (phase>=5) {
       const {surprise,frustration,unexpected}=signals;
-      data.metrics.surprise=surprise;
+      data.metrics.surprise=discovery && !data.prediction.matched
+        ? Math.max(surprise,data.prediction.confidence):surprise;
       data.metrics.frustration=clamp(frustration-0.4*progress-0.15*novelty);
       data.unexpected=surprise>=0.75?unexpected:undefined;
     }
     if (inquiry) Object.assign(data.metrics,inquiry.finish(turn,message));
+    if (!data.focus) delete data.metrics.investigation;
     persist();
     return {...data.metrics};
   }
   function feedbackCue() {
     if (phase<5) return;
     const retry=data.metrics.frustration>=0.6;
-    if (retry || data.unexpected) return {unexpected:data.unexpected,repeatedDifficulty:retry};
+    const prediction=data.prediction?.cycle===data.cycle?data.prediction:undefined;
+    if (retry || data.unexpected || prediction) return {unexpected:data.unexpected,repeatedDifficulty:retry,prediction};
   }
-  return {phase,inquiry,cues,complete,feedbackCue,close:()=>encoder?.close(),metrics:()=>({...data.metrics})};
+  return {phase,lab,inquiry,cues,complete,feedbackCue,close:()=>encoder?.close(),metrics:()=>({...data.metrics})};
 }

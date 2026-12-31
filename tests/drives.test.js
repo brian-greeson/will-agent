@@ -35,7 +35,7 @@ test('2. stagnation brings neglected memories back without changing attention or
   m.remember('A familiar record');
   m.remember('A neglected record');
   const before=m.inspect();
-  for (let i=0;i<12;i++) step(m,'same thought',undefined,'',{}, {recalled:[m.get(1)]});
+  for (let i=0;i<21;i++) step(m,'same thought',undefined,'',{}, {recalled:[m.get(1)]});
   const cues=m.drives.cues(m,[m.get(1)]);
   assert.equal(cues.quiet,true);
   assert.deepEqual(cues.ranked.map(x=>x.id),[2]);
@@ -44,6 +44,24 @@ test('2. stagnation brings neglected memories back without changing attention or
   const old=m.drives.metrics();
   const next=step(m,'','read_file','new knowledge');
   assert.ok(next.boredom<old.boredom && next.noveltySeeking<old.noveltySeeking);
+});
+
+test('boredom builds gradually and distinct observations give lasting relief',t=>{
+  const m=setup(t,5);
+  const idle=()=>step(m,'same thought');
+  const first=idle();
+  assert.ok(Math.abs(first.boredom-0.0085)<1e-9);
+  for(let i=1;i<18;i++) idle();
+  assert.equal(m.drives.metrics().activated,false);
+  for(let i=18;i<40;i++) idle();
+  assert.equal(m.drives.metrics().boredom,1);
+  const read=()=>step(m,'','read_file','Ocean tides follow lunar gravity');
+  const fresh=read();
+  assert.ok(fresh.relief>0.30 && fresh.relief<=0.36);
+  assert.equal(fresh.stagnantCycles,0);
+  assert.ok(idle().boredom<0.72);
+  assert.equal(read().relief,0);
+  assert.equal(step(m,'','read_file','Tool error: unavailable').relief,0);
 });
 
 test('3. questions arise from autonomous output, recur, and can be revised or dropped',t=>{

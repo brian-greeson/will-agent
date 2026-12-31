@@ -12,7 +12,15 @@ function currentInput(memory,input,trial,reason,history) {
   const text=parts.length ? parts.filter(p=>p.type==='text').map(p=>p.text).join(' ') : input?.content;
   const attention=state.attention??'';
   const focus=typeof attention==='string' ? attention : JSON.stringify(attention);
-  const attentionShift=reason ? {reason,focus:input
+  const metrics=memory.drives?.metrics();
+  const activated=!input && memory.drives?.phase>=2 && (metrics?.activated || metrics?.boredom>=0.7);
+  const attentionShift=activated ? {
+    reason:'Boredom activation',
+    focus:'Lower boredom by taking one useful action now. Invoke a tool to test a prediction, obtain new evidence or execute a goal step. Thinking gives no relief. A saved plan gives little. If blocked, finish briefly.',
+    ...(metrics.boredom>=0.9 && {urgent:'Choose the smallest safe check available. Skip further planning.'}),
+    ...(metrics.stagnantCycles>=3 && {change:'Leave the current train of thought. Try a different method or question.',
+      recentTools:history.slice(-3).flatMap(row=>row.tools)})
+  } : reason ? {reason,focus:input
     ? 'Return to Brian’s message. Decide what it needs without rehearsing more versions.'
     : reason==='Repeated tool calls'
       ? 'Review the last tool result. What changed? Choose a different next step or finish.'
@@ -44,12 +52,12 @@ function currentInput(memory,input,trial,reason,history) {
   // A hot reload can retain a memory instance from before count() was added.
   const summary={totalStored:memory.count?.(),spontaneousRecall:memories,recallQuery:query};
   const goals=memory.goals?.summary();
-  const question=!input && !attentionShift && !goals?.active
+  const question=activated ? memory.drives.inquiry?.pick('',metrics.boredom,true) : !input && !attentionShift && !goals?.active
     ? memory.drives?.inquiry?.pick(focus,memory.drives.metrics().boredom??0) : undefined;
-  const feedback=!input && !attentionShift?memory.drives?.feedbackCue():undefined;
+  const feedback=!input && (activated || !attentionShift)?memory.drives?.feedbackCue():undefined;
   const content=JSON.stringify({question,feedback,origin:'internal',position,externalInput:input?'Brian':null,
-    attentionShift,state,stateCapacity,goals,memory:summary,experience:report,experiment});
-  return {event,content,quiet,question,incoming:input?.content,incomingText:text,attentionShift,attention:state.attention,
+    attentionShift,state:activated?{...state,attention:attentionShift.focus}:state,stateCapacity,goals,memory:summary,experience:report,experiment});
+  return {event,content,quiet,activated,question,incoming:input?.content,incomingText:text,attentionShift,attention:state.attention,
     activeGoal:goals?.active,position,recalled:memories,report};
 }
 
@@ -115,7 +123,8 @@ function checkpointPrompt(turn,pending,canResume) {
       ? turn.checkpoint==='Repetition'
         ? 'Call continue_thinking to start fresh with a new focus, use another tool, or finish.'
         : 'Decide whether to call continue_thinking, use another tool, or end this cycle with ordinary text.'
-      : 'Repetition persisted after resuming. Use a tool or finish this cycle with ordinary text.'),
+      : turn.activated ? turn.attentionShift.focus
+      : 'Continuation limit reached. Use a tool or finish this cycle with ordinary text.'),
     ...(turn.checkpoint==='Repetition' ? [
       'You may be going in circles. Take a moment and choose one small next step. If you have enough information, act on your choice now. If something is missing, use a tool to check it. You can also set this aside and finish.'
     ] : []),
@@ -169,7 +178,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const turn=group[0];
     const {event,content,attention,position}=turn;
     const checkpoint=turn.checkpoint;
-    const canResume=checkpoint!=='Repetition' || !turn.resumedRepetition;
+    const canResume=!turn.activated && (turn.hasInput || !memory.drives || turn.continuations<3) && (checkpoint!=='Repetition' || !turn.resumedRepetition);
     const messages=[system];
     if (!checkpoint) {
       const previous=turn.isolated?[]:context.slice(0,-1).flat();
@@ -177,6 +186,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
       for (const m of previous) {
         if ((turn.attentionShift || turn.quiet) && m.role==='assistant') {
           const {reasoning_content,...visible}=m;
+          if (turn.activated && !visible.tool_calls?.length) continue;
           if (visible.content || visible.tool_calls?.length) messages.push(visible);
         } else messages.push(m);
       }
@@ -190,6 +200,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     const log=live && timeline(onThought,turn);
     const continuation=checkpoint==='Repetition'?refocusTool:resumeTool;
     const available=checkpoint && canResume?[continuation,...tools]:tools;
+    // Prioritize observation tools without forcing a network request or a
+    // particular experiment. Leave all user-facing capabilities available.
+    const priority=name=>['lab','read_file','list_files','read_url','search_web'].includes(name)?0:1;
+    const offered=turn.activated?available.toSorted((a,b)=>priority(a.name)-priority(b.name)):available;
+    if (turn.activated && !checkpoint) log?.emit('attention','Attention shift',turn.attentionShift.focus);
     if (checkpoint) log?.emit('checkpoints','Checkpoint',checkpoint);
     let result;
     try {
@@ -199,9 +214,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
             experience:turn.report,previousTools:history.at(-1)?.tools,
             started:turn.started,continuations:turn.continuations,previous:turn.generated,
             text:checkpoint?'':(turn.draft?.content??'').slice(-1200),position,capacity:contextWindow,
-            limit:checkpoint?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
+            limit:checkpoint || turn.activated?384:model.maxTokens,checkpoint,decision:lastDecision,repetition:turn.repetition
           });
-          result=await infer(messages,available,signal,current && ((text,timing,reasoning)=>{
+          result=await infer(messages,offered,signal,current && ((text,timing,reasoning)=>{
             log.delta(current,text,reasoning,timing?.predicted_n);
             if (text && !checkpoint) current.text=(current.text+text).slice(-1200);
             if (timing) {
@@ -209,7 +224,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
               current.generated=timing.predicted_n;
               current.tokensPerSecond=timing.predicted_per_second;
             }
-          }),{checkpoint:!!checkpoint,copies:checkpoint?0:copies});
+          }),{checkpoint:!!checkpoint || !!turn.activated,copies:checkpoint?0:copies});
           break;
         } catch (error) {
           log?.flush();
@@ -328,6 +343,7 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     group[0]={role:turn.hasInput?'user':'system',content:event};
     group.push(result.message);
     const resultsStart=group.length;
+    const failuresBefore=counts.failures;
     if (!log && (turn.prefix || message.content)) onThought?.(turn.prefix+(message.content??''),position);
     for (const call of result.message.tool_calls??[]) {
       const started=performance.now();
@@ -342,6 +358,11 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     }
     recordExperience(history,turn,message,group.slice(resultsStart));
     const metrics=memory.drives?.complete(turn,message,group.slice(resultsStart));
+    if (!turn.hasInput) {
+      counts.samples++;
+      counts.errors+=counts.failures-failuresBefore;
+      if (metrics?.productive) counts.productive++;
+    }
     if (metrics) log?.emit('attention','Drive measurements',JSON.stringify(metrics));
     log?.emit('cycle','Cycle complete','Completed',{tokens:turn.generated,ms:Date.now()-turn.started});
     const attentionChanged=JSON.stringify(attention)!==JSON.stringify(memory.inspect().state.attention);
@@ -351,5 +372,9 @@ export async function think({memory,self,tools,infer,signal,takeInput,pendingInp
     if (context.length>64 || result.usage?.total_tokens>=contextWindow-1)
       context.splice(0,Math.floor(context.length/3));
     if (shouldReload?.()) return;
+    if (turn.activated && metrics?.stagnantCycles>=12 && !pendingInputs().length && !signal.aborted) {
+      // Back off a fruitless autonomous loop, checking for input every 100 ms.
+      for (let i=0;i<10 && !pendingInputs().length && !signal.aborted;i++) await delay(100);
+    }
   }
 }

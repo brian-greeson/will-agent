@@ -50,7 +50,7 @@ async function run(signal) {
   function open() {
     const config=store.readConfig();
     const memory=store.open();
-    const self=createSelf(import.meta.dirname,config,editing);
+    const self=createSelf(import.meta.dirname,config,editing,memory.revisions);
     return {config,memory,self,context:[],...code.createTools(memory,communicate,self),close:memory.close};
   }
   async function cycles(stop) {

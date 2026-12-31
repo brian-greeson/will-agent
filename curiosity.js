@@ -18,6 +18,7 @@ export function questions(data,persist,phase,sketch) {
         duplicate.status='open';
         duplicate.created=data.cycle;
         duplicate.investigations=0;
+        for (const field of ['nextStep','finding','attempts','lastProgress','motivation']) delete duplicate[field];
         delete duplicate.answer;
         delete duplicate.support;
         delete duplicate.evidence;
@@ -34,7 +35,7 @@ export function questions(data,persist,phase,sketch) {
     items.push(q);
     return q;
   }
-  function wonder({action,question,id,answer}) {
+  function wonder({action,question,id,answer,nextStep,motivation,finding}) {
     if (action==='list') return items.filter(q=>q.status==='open' && q.id>(id??0)).slice(0,5).map(publicItem);
     if (action==='ask') {
       const q=add(question,'deliberate');
@@ -50,8 +51,14 @@ export function questions(data,persist,phase,sketch) {
       q.question=revised;
       delete q.evidence;
       q.investigations=0;
+      for (const field of ['nextStep','finding','attempts','lastProgress','motivation']) delete q[field];
       q.created=data.cycle;
     } else if (action==='investigate') {
+      const notes={};
+      for (const [field,value] of Object.entries({nextStep,motivation,finding}))
+        if (value!==undefined) notes[field]=text(value);
+      Object.assign(q,notes);
+      q.attempts=(q.attempts??0)+1;
       data.focus=id;
       q.last=data.cycle;
     } else if (action==='abandon') {
@@ -78,14 +85,17 @@ export function questions(data,persist,phase,sketch) {
     persist();
     return publicItem(q);
   }
-  function publicItem({id,question,status,answer,support}) {
-    return {id,question,status,answer,support};
+  function publicItem(q) {
+    const {id,question,status,answer,support,nextStep,motivation,finding,attempts,lastProgress}=q;
+    return {id,question,status,answer,support,nextStep,motivation,finding,attempts,lastProgress,
+      evidence:q.evidence?.map(({cycle,source,run})=>({cycle,source,run}))};
   }
   function observe(item) {
     // Link observed evidence only while the question is actually in view.
     const q=items.find(q=>q.id===data.focus && q.status==='open' && data.cycle-q.last<=5);
-    if (!q || !sketch(q.question).words.some(w=>item.words.includes(w))) return;
+    if (!q || !item.run && !sketch(q.question).words.some(w=>item.words.includes(w))) return;
     if (q.evidence?.some(e=>e.key===item.key)) return;
+    q.lastProgress=data.cycle;
     q.investigations++;
     q.evidence=[...(q.evidence??[]),item].slice(-4);
   }
@@ -102,13 +112,15 @@ export function questions(data,persist,phase,sketch) {
     const words=terms(q.question);
     const related=words.intersection(context).size/Math.max(1,words.size);
     const rest=Math.min(1,(data.cycle-(q.last??q.created))/24);
-    return 0.25+0.3*related+0.25*rest+(q.origin==='deliberate'?0.1:0)+0.1/(1+q.investigations);
+    const interest=Math.min(1,q.investigations/Math.max(1,q.attempts??0));
+    return 0.2+0.05*interest+(q.nextStep?0.05:0)+0.3*related+0.25*rest+(q.origin==='deliberate'?0.1:0)+0.05/(1+q.investigations);
   }
-  function pick(focus,pressure) {
+  function pick(focus,pressure,urgent=false) {
     const context=terms(focus);
     const open=items.filter(q=>q.status==='open');
     const active=open.find(q=>q.id===data.focus && data.cycle-q.last<=5);
     if (active) return publicItem(active);
+    if (urgent && open.length) return publicItem(open.sort((a,b)=>score(b,context)-score(a,context))[0]);
     if (data.cycle%(pressure>=0.5?3:8)) return;
     const ready=open.filter(q=>data.cycle-(q.last??-100)>=12);
     const best=ready.sort((a,b)=>score(b,context)-score(a,context))[0];
