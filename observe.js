@@ -2,10 +2,12 @@ import {createServer} from 'node:net';
 import {createInterface} from 'node:readline';
 
 // A single local subscriber may disconnect without blocking cognition.
-export function observe(socket) {
+export function observe(socket,classifier=()=>undefined) {
   if (!socket) return;
   let client, opening=[], state, pending, sequence=0, reload='idle';
-  function publishStatus() { publish({kind:'status',state,hotReload:true,reload}); }
+  function publishStatus() {
+    publish({kind:'status',state,hotReload:true,reload,shadowMode:classifier()?.mode});
+  }
   const server=createServer(connection=>{
     client?.destroy();
     client=connection;
@@ -15,6 +17,12 @@ export function observe(socket) {
       if (pending?.peer===connection) pending.finish('unknown');
     });
     createInterface({input:connection}).on('error',()=>connection.destroy()).on('line',line=>{
+      const change=/^shadow (off|shadow|advisory) (\d{1,12})$/.exec(line);
+      if (change && client===connection) {
+        const current=classifier();
+        current?.setMode(change[1]);
+        publish({kind:'shadow',id:change[2],shadowMode:current?.mode});
+      }
       if (pending?.peer===connection && line==='ack '+pending.id) pending.finish('accepted');
     });
     if (state) publishStatus();

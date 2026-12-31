@@ -30,7 +30,11 @@ async function run(signal) {
   signal.addEventListener('abort',()=>term.close(),{once:true});
   const queue=[];
   let code={think,infer,parseInput,model,createTools}, reload=false;
-  let live;
+  let live,reloadResult;
+  const toolOptions={
+    data:process.env.WILL_DB?undefined:'/models/agents/will',
+    reload(){reload=true; live?.reload('pending');}
+  };
   let editing=process.env.WILL_SELF_EDIT!=='0';
   let state='thinking', failedLimit, controller, running, confirmation, session;
 
@@ -51,7 +55,7 @@ async function run(signal) {
     const config=store.readConfig();
     const memory=store.open();
     const self=createSelf(import.meta.dirname,config,editing,memory.revisions);
-    return {config,memory,self,context:[],...code.createTools(memory,communicate,self),close:memory.close};
+    return {config,memory,self,context:[],...code.createTools(memory,communicate,self,toolOptions),close:memory.close};
   }
   async function cycles(stop) {
     while (!stop.aborted) {
@@ -59,20 +63,22 @@ async function run(signal) {
       if (reload && session.context.at(-1)?.length!==1) {
         try {
           const next=await loadRevision(model);
-          const {tools,advance}=next.createTools(session.memory,communicate,session.self);
+          const {tools,advance}=next.createTools(session.memory,communicate,session.self,toolOptions);
           if (!Array.isArray(tools) || !tools.length || tools.some(t=>typeof t.execute!=='function') ||
               typeof advance!=='function') throw Error('Invalid tool set.');
           Object.assign(session,{tools,advance});
           code=next;
+          reloadResult='Reload applied. Verify the changed behavior.';
           live?.reload('applied');
           console.error('Reloaded cognition, inference and tools.');
         } catch(error) {
+          reloadResult='Reload rejected. Previous code remains active. Inspect edits and undo if needed.';
           live?.reload('failed');
           console.error('Reload rejected:',error.message);
         }
         reload=false;
       }
-      await code.think({...session,infer:code.infer,signal:stop,shouldReload:()=>reload,
+      await code.think({...session,infer:code.infer,signal:stop,shouldReload:()=>reload,takeReload:()=>{const status=reloadResult; reloadResult=undefined; return status;},
         onStatus:status,onThought:live?.thought,contextWindow:model.contextWindow,takeInput:()=>queue.shift(),pendingInputs:()=>queue});
     }
   }
@@ -118,6 +124,7 @@ async function run(signal) {
         if (!store.pendingRestore()) session={...open(),context};
         throw error;
       }
+      live?.status(state);
       queue.length=0;
       return console.log('Restored '+name+'.');
     }
@@ -169,7 +176,7 @@ async function run(signal) {
   },1000);
   try {
     session=open();
-    live=observe(process.env.WILL_OBSERVE_SOCKET);
+    live=observe(process.env.WILL_OBSERVE_SOCKET,()=>session?.memory.drives?.classifier);
     live?.status(state);
     console.log('Will • '+model.id+' • '+model.contextWindow+' tokens • continuous • /help');
     start();

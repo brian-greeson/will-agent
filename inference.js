@@ -158,13 +158,13 @@ async function readStream(response,preview,copies,limit) {
   throw Error('Incomplete generation stream.');
 }
 
-export async function infer(messages,tools,signal,preview,{checkpoint=false,copies=0}={}) {
-  const limit=checkpoint ? 384 : model.maxTokens;
+export async function infer(messages,tools,signal,preview,{copies=0}={}) {
+  const limit=model.maxTokens;
   const stream=!!(preview || copies);
   const last=messages.at(-1);
   const body=JSON.stringify({
     model:model.id,messages:messages.map(normalizeMessage),max_tokens:limit,stream,
-    ...(checkpoint && {chat_template_kwargs:{enable_thinking:false}}),
+    chat_template_kwargs:{enable_thinking:true},
     ...(stream && {stream_options:{include_usage:true},timings_per_token:true}),
     ...(last?.role==='assistant' && {
       add_generation_prompt:false,continue_final_message:last.content?'content':'reasoning_content'

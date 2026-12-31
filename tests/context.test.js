@@ -68,3 +68,21 @@ test('streaming interrupts indecision only in reasoning, before a tool call',asy
     assert.equal(result.finish_reason,channel==='content'||calling?'stop':'repetition');
   }
 });
+
+test('normal and checkpoint requests enable thinking with the configured budget',async t=>{
+  const requests=[];
+  t.mock.method(http,'request',(_url,_options,respond)=>({
+    on(){return this;},
+    end(body){
+      requests.push(JSON.parse(body));
+      const data=JSON.stringify({choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}]});
+      respond(Object.assign(Readable.from([data]),{statusCode:200,headers:{}}));
+    }
+  }));
+  for (const checkpoint of [false,true]) await infer([],[],undefined,undefined,{checkpoint});
+  assert.equal(requests.length,2);
+  for (const request of requests) {
+    assert.equal(request.chat_template_kwargs.enable_thinking,true);
+    assert.equal(request.max_tokens,model.maxTokens);
+  }
+});

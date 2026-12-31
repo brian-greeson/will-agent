@@ -7,3 +7,5 @@ node_modules/
 *.log
 
 /.run2/
+
+.will-undo-*

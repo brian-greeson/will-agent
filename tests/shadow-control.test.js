@@ -1,0 +1,40 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {metacognition} from '../metacognition.js';
+import {observe} from '../observe.js';
+import {createConnection} from 'node:net';
+import {createInterface} from 'node:readline';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+test('Observe controls only a configured classifier and switching off cancels work',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'shadow-'));
+  const socket=join(dir,'live.sock');
+  const classifier=metacognition({WILL_CLASSIFIER_MODEL:'local'});
+  const live=observe(socket,()=>classifier);
+  live.status('thinking');
+  const peer=createConnection(socket);
+  t.after(()=>{peer.destroy();live.close();rmSync(dir,{recursive:true,force:true});});
+  const lines=createInterface({input:peer})[Symbol.asyncIterator]();
+  const read=async()=>JSON.parse((await lines.next()).value);
+  assert.equal((await read()).shadowMode,'off');
+  peer.write('shadow bogus 1\nshadow shadow 2\n');
+  const ack=await read();
+  assert.equal(ack.id,'2');
+  assert.equal(ack.shadowMode,'shadow');
+  let signal;
+  t.mock.method(globalThis,'fetch',(_,options)=>{
+    signal=options.signal;
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+  });
+  const goal={id:1};
+  const run=()=>classifier.observe({activeGoal:goal},{},[],{cycle:4},goal);
+  for (let i=0;i<4;i++) run();
+  assert.equal(signal.aborted,false);
+  peer.write('shadow off 3\n');
+  assert.equal((await read()).shadowMode,'off');
+  assert.ok(signal.aborted);
+  for (let i=0;i<4;i++) run();
+  assert.ok(signal.aborted);
+});

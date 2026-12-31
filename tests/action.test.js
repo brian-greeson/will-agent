@@ -77,8 +77,9 @@ test('activation replaces stale attention on the next autonomous inference even 
         assert.match(input.attentionShift.focus,/taking one useful action/);
         assert.equal(input.memory.recallQuery,'');
         assert.equal(input.state.attention,input.attentionShift.focus);
-        assert.equal(options.checkpoint,true);
-        assert.equal(available[0].name,'lab');
+        assert.equal(options.checkpoint,false);
+        assert.deepEqual(available.map(t=>t.name),tools.map(t=>t.name));
+        assert.ok(available.findIndex(t=>t.name==='lab')>0);
         assert.ok(!messages.some(m=>m.content==='more reflection'));
       }
       if (cycle===2) return {message:{role:'assistant',tool_calls:[call('lab',run)]}};
@@ -136,4 +137,85 @@ test('self edits need measured improvement, preserve revisions and reject extern
   writeFileSync(file,'changed');
   after.rollback();
   assert.equal(readFileSync(file,'utf8'),'initial');
+});
+
+test('even maximum boredom allows a checkpoint to continue thinking',async t=>{
+  const {memory,self,tools,complete}=runtime(t);
+  t.after(()=>memory.close());
+  for (let i=0;i<50;i++) complete({content:'Repeated'});
+  assert.equal(memory.drives.metrics().boredom,1);
+  const controller=new AbortController();
+  let step=0;
+  await think({memory,self,tools,signal:controller.signal,takeInput:()=>undefined,
+    advance:()=>controller.abort(),
+    async infer(messages,available,signal,preview,options) {
+      step++;
+      assert.equal(options.checkpoint,step===2);
+      if (step===1) {
+        assert.doesNotMatch(messages.at(-1).content,/skip further planning/i);
+        return {finish_reason:'length',message:{role:'assistant',reasoning_content:'First consider'}};
+      }
+      if (step===2) {
+        assert.ok(available.some(tool=>tool.name==='continue_thinking'));
+        return {message:{role:'assistant',tool_calls:[call('continue_thinking',{})]}};
+      }
+      assert.equal(messages.at(-1).reasoning_content,'First consider');
+      return {message:{role:'assistant',content:'Done'}};
+    }});
+  assert.equal(step,3);
+});
+
+test('both exact maxima pause the active goal once and preserve working context',async t=>{
+  const {memory,self,tools}=runtime(t);
+  t.after(()=>memory.close());
+  const {goal}=memory.goals.create({objective:'Test logic',doneWhen:'Verified'});
+  const saved=memory.remember('A useful observation');
+  memory.setState('attention','Keep this');
+  const scores=[
+    {boredom:1,frustration:0.9999},
+    {boredom:0.9999,frustration:1},
+    {boredom:1,frustration:1},
+    {boredom:1,frustration:1}
+  ];
+  let i=0;
+  t.mock.method(memory.drives,'complete',()=>scores[i]);
+  const context=[];
+  const controller=new AbortController();
+  await think({memory,self,tools,context,signal:controller.signal,takeInput:()=>undefined,
+    advance(){
+      assert.equal(memory.goals.summary().active?.id,i<2?goal.id:undefined);
+      if (++i===scores.length) controller.abort();
+    },
+    async infer(messages){
+      if (i===3) {
+        assert.equal(JSON.parse(messages.at(-1).content).goals.active,null);
+        assert.ok(messages.some(m=>m.content==='before pause'));
+      }
+      return {message:{role:'assistant',content:'before pause'}};
+    }});
+  const record=memory.goals.review({id:goal.id});
+  assert.equal(record.goal.status,'paused');
+  assert.equal(record.progress.length,2);
+  assert.match(record.progress[0].note,/boredom and frustration/);
+  assert.equal(context.length,4);
+  assert.equal(memory.inspect().state.attention,'Keep this');
+  assert.equal(memory.get(saved.id).content,saved.content);
+});
+
+test('a reload with both scores at maximum pauses the goal before inference',async t=>{
+  const {memory,self,tools,complete}=runtime(t);
+  t.after(()=>memory.close());
+  memory.goals.create({objective:'Test logic',doneWhen:'Verified'});
+  for (let i=0;i<50;i++)
+    complete({tool_calls:[call('lab',{})]},[{content:'Tool error: invalid'}]);
+  assert.equal(memory.drives.metrics().frustration,1);
+  assert.equal(memory.drives.metrics().boredom,1);
+  const controller=new AbortController();
+  await think({memory,self,tools,signal:controller.signal,takeInput:()=>undefined,
+    advance:()=>controller.abort(),
+    async infer(messages){
+      assert.equal(JSON.parse(messages.at(-1).content).goals.active,null);
+      return {message:{role:'assistant',content:'Fresh direction'}};
+    }});
+  assert.equal(memory.goals.summary().deferred,1);
 });

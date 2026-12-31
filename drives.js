@@ -1,3 +1,4 @@
+import {metacognition} from './metacognition.js';
 import {laboratory} from './tools/lab.js';
 import {questions} from './curiosity.js';
 import {hash} from 'node:crypto';
@@ -90,7 +91,10 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     ?? {cycle:0,seen:[],recent:[],metrics:{}};
   const save=db.prepare('UPDATE will_internal SET drives=? WHERE id=1');
   function persist() { save.run(JSON.stringify(data)); }
-  const lab=phase>=5?laboratory(data,persist):undefined;
+  const classifier=phase>=5?metacognition():undefined;
+  const health=data.toolHealth??={};
+  const bindLab=factory=>factory(data,persist);
+  const lab=phase>=5?bindLab(laboratory):undefined;
   const inquiry=phase>=3?questions(data,persist,phase,sketch):undefined;
   // Trials disappear on restart. Keep the pending comparison equally short-lived.
   let comparison,encoder;
@@ -206,7 +210,9 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     const signals=phase>=5?feedback(prior,actions,results,data.metrics.frustration??0):{};
     data.recent.push({thought,action,outcome,ids,attempts:signals.attempts});
     if (data.recent.length>16) data.recent.shift();
-    data.metrics={phase,cycle,semantic:!!encoder,familiarity,novelty};
+    if (actions.some((a,i)=>calls[i]==='lab' && parsed(a.function.arguments)?.action==='run' &&
+        parsed(results[i]?.content)?.series)) health.lastExperiment=cycle;
+    data.metrics={phase,cycle,semantic:!!encoder,familiarity,novelty,...health};
     let progress=0;
     if (phase>=4) {
       const compared=checkedExperiment(calls,results);
@@ -275,11 +281,13 @@ export function openDrives(db,phase=Number(process.env.WILL_DRIVE_PHASE??5)) {
     persist();
     return {...data.metrics};
   }
-  function feedbackCue() {
+  function feedbackCue(goal) {
     if (phase<5) return;
     const retry=data.metrics.frustration>=0.6;
     const prediction=data.prediction?.cycle===data.cycle?data.prediction:undefined;
-    if (retry || data.unexpected || prediction) return {unexpected:data.unexpected,repeatedDifficulty:retry,prediction};
+    const assessment=classifier?.cue(goal,data.metrics);
+    if (retry || data.unexpected || prediction || assessment)
+      return {unexpected:data.unexpected,repeatedDifficulty:retry,prediction,...(assessment && {assessment})};
   }
-  return {phase,lab,inquiry,cues,complete,feedbackCue,close:()=>encoder?.close(),metrics:()=>({...data.metrics})};
+  return {phase,health,lab,bindLab,inquiry,cues,complete,feedbackCue,classifier,close:()=>{classifier?.reset();encoder?.close();},metrics:()=>({...data.metrics})};
 }
